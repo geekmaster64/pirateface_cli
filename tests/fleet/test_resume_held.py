@@ -69,6 +69,7 @@ class ResumeHeldTests(unittest.TestCase):
             mock.patch("pirateface.fleet.download.api.TRACKERS", ()),
             mock.patch("pirateface.fleet.download.api.download", return_value=None),
             mock.patch("pirateface.fleet.download.api.torrent_file", return_value=data),
+            mock.patch("pirateface.fleet.download._account_tracker", return_value=None),
         ):
             t0 = time.monotonic()
             runner._resume_held(self.fleet, self.held, self.handles)

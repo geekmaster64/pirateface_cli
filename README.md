@@ -37,6 +37,7 @@ pf seed --update-trackers   # add your seeding tracker to torrents already seedi
 pf seed --per-file          # one swarm per shared file (1 MiB+), on by default (--no-per-file to turn off)
 pf seed --budget 200G       # download and seed the most-needed model files, in a dedicated folder
                             # (pf smart-seed --budget 200G is the same command)
+                            # a saved account key is announced on its own tracker; seeding points count that
 pf submit --repo org/model FOLDER  # package and submit a folder (--dry-run to preview; still writes the output folder)
 pf work                    # build torrents for queued model requests, streamed from Hugging Face
 pf work --hashing-threads 3  # stream and hash up to three files of the same model at once
@@ -134,7 +135,7 @@ A pointer keeps up to 4 torrents, newest first; publishing keeps what others pub
 | `PF_STALL_TIMEOUT` | seconds of no progress before a download gives up (default 60) |
 | `PF_ONLY_STALL_TIMEOUT` | the stall budget when the swarm is the only path (default 600) |
 
-Downloads use libtorrent's defaults: listen on `0.0.0.0:0,[::]:0` (change via `PF_LISTEN`; bind loopback only via `PF_NO_INCOMING`), DHT peer discovery (LSD is disabled), and uncapped upload while downloading. UPnP and NAT-PMP port mapping are both disabled, and no port is opened for a downloading client.
+Downloads use libtorrent's defaults: listen on `0.0.0.0:0,[::]:0` (change via `PF_LISTEN`; bind loopback only via `PF_NO_INCOMING`), DHT peer discovery (LSD is disabled), and uncapped upload while downloading. UPnP and NAT-PMP port mapping are both disabled, and no port is opened for a downloading client. Announces go to every tracker in every tier, so a seeding tracker added beside the public ones is contacted.
 
 These settings also apply in Hugging Face hook mode, where no CLI flags are parsed: `PF_NO_UPLOAD`, `PF_MAX_UPLOAD_RATE` and `PF_NO_DHT` become the session's defaults, and explicit `pf download` flags still override them. In hook mode the fetched torrent stays open (and seeding) for the life of the Python process with uploads governed by these caps, so a long-running process such as a training run uploads at no limit unless you set one.
 

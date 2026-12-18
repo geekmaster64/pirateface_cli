@@ -91,7 +91,8 @@ _SMART_SEED_DESCRIPTION = (
     "needs most -- ranked by scarcity and demand -- into a dedicated folder, and seeds them from there. It "
     "re-checks the plan about every 45 minutes and evicts only the files the plan names, and only when "
     "higher-priority files need the space. Files are only ever placed inside the Smart Seeding directory; user "
-    "download folders are never touched. Keeps running to keep seeding; Ctrl-C stops it."
+    "download folders are never touched. A saved account key is announced on its own tracker, which is what "
+    "seeding points are counted from. Keeps running to keep seeding; Ctrl-C stops it."
 )
 
 

@@ -9,12 +9,14 @@ import re
 import libtorrent as lt
 
 from pirateface import config, ui
+from pirateface._internal.key import KEY_FILE, read_key
 from pirateface.client import alerts, api
 from pirateface.client.files import Unsafe, _file_index, files_in
 from pirateface.client.torrent.helpers import _pieces_for, _wait_until
 from pirateface.client.torrent.session import _get_session
 from pirateface.fleet import store
 from pirateface.magnet import _CHECKING, _wait_download
+from pirateface.seed.user import SEEDING_TRACKER
 
 _V1 = re.compile(r"[0-9a-f]{40}")
 _V2 = re.compile(r"[0-9a-f]{64}")
@@ -40,9 +42,110 @@ def _magnet(infohash):
     raise FetchError(f"{infohash} is not a v1 (40-hex) or v2 (64-hex) infohash")
 
 
+# Resolved once per process. None means there is no account tracker to add (no key, or the site and the
+# saved copy both came up empty). The URL is a credential: it is never printed.
+_account_tracker_checked = False
+_account_tracker_url = None
+
+
+def _saved_tracker_path():
+    return KEY_FILE.parent / "seeding-tracker"
+
+
+def _read_saved_tracker():
+    """The account tracker saved from the last answer, or None. A site outage at startup must not drop it."""
+    try:
+        url = _saved_tracker_path().read_text().strip()
+    except OSError:
+        return None
+    return url if SEEDING_TRACKER.fullmatch(url) else None
+
+
+def _save_tracker(url):
+    """Remember the account tracker beside the key, owner-only. The next start can announce it if the site is down."""
+    path = _saved_tracker_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with contextlib.suppress(OSError):
+            path.parent.chmod(0o700)
+        path.touch(mode=0o600)
+        path.write_text(url + "\n")
+        with contextlib.suppress(OSError):
+            path.chmod(0o600)
+    except OSError:
+        pass
+
+
+def _fetch_account_tracker():
+    """The :6970 URL /api/trackers returns for this key, or None when the site gave only the public pair."""
+    key = read_key()
+    if not key:
+        return None
+    try:
+        urls = api.trackers(key) or []
+    except Exception:
+        return None
+    for url in reversed(list(urls)):
+        if SEEDING_TRACKER.fullmatch(url):
+            return url
+    return None
+
+
+def _account_tracker():
+    """This process's account seeding tracker, looked up once. No key means None and nothing is said:
+    seeding without an account is allowed. A key whose tracker cannot be found is said once, because
+    announces on the public trackers alone earn no seeding points."""
+    global _account_tracker_checked, _account_tracker_url
+    if _account_tracker_checked:
+        return _account_tracker_url
+    _account_tracker_checked = True
+    if not read_key():
+        return None
+    fresh = _fetch_account_tracker()
+    if fresh:
+        _save_tracker(fresh)
+        _account_tracker_url = fresh
+        print("[pirateface] smart-seed: account seeding tracker will be announced", flush=True)
+        return fresh
+    saved = _read_saved_tracker()
+    if saved:
+        _account_tracker_url = saved
+        print(
+            "[pirateface] smart-seed: Pirate Face did not return an account seeding tracker; announcing the saved one",
+            flush=True,
+        )
+        return saved
+    print(
+        "[pirateface] smart-seed: Pirate Face did not return an account seeding tracker; "
+        "announces stay on the public trackers and this run earns no seeding points",
+        flush=True,
+    )
+    return None
+
+
+def _attach_account_tracker(atp):
+    """Add this account's :6970 tracker on its own tier.
+
+    Seeding points are counted from announces on that tracker. libtorrent merges atp.trackers with the
+    trackers already in the .torrent and, when they share a tier, announces only the first that answers.
+    The account URL then never hears from the node. Its own tier, with the session announcing every tier,
+    is what makes the announce happen. Trackers sit outside the info dict, so the infohash does not change.
+    """
+    extra = _account_tracker()
+    trackers = [str(url) for url in atp.trackers]
+    if extra and extra not in trackers:
+        trackers.append(extra)
+    atp.trackers = trackers
+    # Only when the account tracker is there. Splitting the public pair into tiers without it would make
+    # libtorrent skip the second public tracker on a session that does not announce every tier.
+    if extra:
+        atp.tracker_tiers = list(range(len(trackers)))
+
+
 def _torrent_params(model):
-    """Add-torrent params for one plan model: the site's public trackers, plus the site's .torrent when
-    it is listed there so the commit-pinned web seed and file list are known without waiting on a peer."""
+    """Add-torrent params for one plan model: the site's public trackers, the account seeding tracker when
+    a key is saved, plus the site's .torrent when it is listed there so the commit-pinned web seed and file
+    list are known without waiting on a peer."""
     atp = lt.parse_magnet_uri(_magnet(model.infohash))
     atp.trackers = list(api.TRACKERS)
     # The plan names the exact torrent by infohash, while the repo's current .torrent may be a newer revision.
@@ -62,6 +165,7 @@ def _torrent_params(model):
             hashes = ti.info_hashes()
             if str(hashes.v1) == model.infohash or (hashes.has_v2() and str(hashes.v2) == model.infohash):
                 atp.ti = ti
+    _attach_account_tracker(atp)
     return atp
 
 
