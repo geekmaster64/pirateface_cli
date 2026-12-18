@@ -1,5 +1,6 @@
 """pf work: the loop. Takes a job, builds it, submits it; --once takes one job and exits."""
 
+import random
 import sys
 import time
 from dataclasses import dataclass, field
@@ -16,6 +17,11 @@ from pirateface.work.runner.jobs import _resume_once, _work_once
 
 WORK_BACKOFF_MIN = 30  # the first pause after a failed lease poll or a failed job; doubles to the cap
 WORK_BACKOFF_MAX = 300  # cap for a failed poll or job; a lease the account still holds waits longer (LeaseHeld)
+# The same +/- 25% as the smart-seed plan poll. Applied to the real clock only, and only to these
+# failure pauses: a lease still held has to wait out its full lapse, and the idle interval is the
+# caller's. Workers that reach the same cap otherwise wake together, and the first to poll takes the
+# site's next Hugging Face allowance.
+JITTER = 0.25
 # The site drops a lease after 10 minutes without a renewal, which is the number its own recovery message states.
 # Waiting past that, in one go, is the only pause a client can guarantee clears a lease it cannot release; see
 # LeaseHeld for why it cannot release it. Against another worker it buys nothing but a polite retry cadence.
@@ -58,8 +64,15 @@ class Outcome:
     state: LoopState
     message: str | None = None  # line to print before acting
     exit_code: int | None = None  # exit code when action is EXIT
-    sleep: float | None = None  # seconds to sleep before acting
+    sleep: float | None = None  # seconds to sleep before acting; the schedule, before the clock spreads it
+    spread: bool = False  # the real clock waits this pause +/- JITTER; a caller-supplied sleep sees the schedule
     stderr: bool = False  # True prints the message to stderr
+
+
+def _spread(seconds):
+    """The scheduled pause, moved by up to JITTER either way. A whole number of seconds, and never zero
+    when the schedule is not: the idle wait counts seconds one by one so a drain can cut it short."""
+    return max(1, round(seconds * random.uniform(1 - JITTER, 1 + JITTER)))
 
 
 def _consent():
@@ -86,6 +99,10 @@ def run(args, *, post=None, sleep=None, trackers_of=None):
     proofs call the API directly, so a test that scripts a 200 job would still reach the network. The cases in
     tests/runner.py stop at the poll boundary for that reason."""
     post = site.request if post is None else post
+    # A caller-supplied sleep records the schedule. The real clock spreads failure pauses; lease-lapse
+    # and idle waits stay exact because their Outcome.spread is false. sleep itself is left as given:
+    # None selects the drain-aware idle wait, and a test's function is both waits.
+    clock = sleep is None
     trackers_of = api.trackers if trackers_of is None else trackers_of
     user.YES = args.yes
     try:
@@ -104,7 +121,7 @@ def run(args, *, post=None, sleep=None, trackers_of=None):
     max_download_rate = None if args.max_download_rate is None else args.max_download_rate * 1_000_000
     try:
         with state.lock(args.name):
-            return _run_locked(args, key, trackers, max_bytes, max_download_rate, post=post, sleep=sleep)
+            return _run_locked(args, key, trackers, max_bytes, max_download_rate, post=post, sleep=sleep, clock=clock)
     except state.CheckpointLocked:
         label = args.name or "default"
         sys.exit(f"error: worker {label} already has an active checkpoint lock; stop it or choose another --name")
@@ -168,8 +185,9 @@ def _step(args, loop, key, trackers, max_bytes, max_download_rate, *, post):
         return Outcome(
             NextAction.RETRY,
             LoopState(pending, backoff.escalate()),
-            message=f"error: {e}. Checking again in {backoff.seconds} s.",
+            message=f"error: {e}. Checking again in about {backoff.seconds} s.",
             sleep=backoff.seconds,
+            spread=True,
             stderr=True,
         )
     except (OSError, RuntimeError) as e:
@@ -185,8 +203,9 @@ def _step(args, loop, key, trackers, max_bytes, max_download_rate, *, post):
         return Outcome(
             NextAction.RETRY,
             LoopState(None, backoff.escalate()),
-            message=f"error: {e}. Taking the next job in {backoff.seconds} s.",
+            message=f"error: {e}. Taking the next job in about {backoff.seconds} s.",
             sleep=backoff.seconds,
+            spread=True,
             stderr=True,
         )
     except user.SeedError as e:
@@ -212,8 +231,9 @@ def _step(args, loop, key, trackers, max_bytes, max_download_rate, *, post):
         return Outcome(
             NextAction.RETRY,
             LoopState(None, backoff.escalate()),
-            message=f"Job not listed. Taking the next job in {backoff.seconds} s.",
+            message=f"Job not listed. Taking the next job in about {backoff.seconds} s.",
             sleep=backoff.seconds,
+            spread=True,
             stderr=True,
         )
     # A listed job answered the site: the pause resets.
@@ -222,19 +242,19 @@ def _step(args, loop, key, trackers, max_bytes, max_download_rate, *, post):
     return Outcome(NextAction.RETRY, LoopState(None, backoff.reset()))
 
 
-def _run_locked(args, key, trackers, max_bytes, max_download_rate, *, post, sleep):
+def _run_locked(args, key, trackers, max_bytes, max_download_rate, *, post, sleep, clock):
     from pirateface.work import drain
 
     try:
         with drain.running(args.name) as requested:
             idle = partial(drain.wait, requested=requested) if sleep is None else sleep
             retry = time.sleep if sleep is None else sleep
-            return _loop(args, key, trackers, max_bytes, max_download_rate, post, idle, retry, requested)
+            return _loop(args, key, trackers, max_bytes, max_download_rate, post, idle, retry, requested, clock)
     except OSError as e:
         sys.exit(f"error: {e}")
 
 
-def _loop(args, key, trackers, max_bytes, max_download_rate, post, idle, retry, requested):
+def _loop(args, key, trackers, max_bytes, max_download_rate, post, idle, retry, requested, clock):
     loop = LoopState(pending=state.load(args.name))
     while True:
         if not loop.pending and requested():
@@ -245,7 +265,8 @@ def _loop(args, key, trackers, max_bytes, max_download_rate, post, idle, retry, 
         if outcome.message:
             print(outcome.message, file=sys.stderr if outcome.stderr else None)
         if outcome.sleep is not None:
-            sleep(outcome.sleep)
+            wait = _spread(outcome.sleep) if clock and outcome.spread else outcome.sleep
+            sleep(wait)
         if outcome.action is NextAction.EXIT:
             return outcome.exit_code
         loop = outcome.state

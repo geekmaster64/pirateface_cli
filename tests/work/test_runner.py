@@ -172,6 +172,14 @@ class Loop(unittest.TestCase):
         script = Script((204, None))
         self.assertEqual(runner.run(self.args, post=script, sleep=Sleeps(0), trackers_of=lambda key: []), 0)
 
+    def test_a_failure_pause_spreads_by_a_quarter_and_stays_a_whole_number(self):
+        """drain.wait counts whole seconds. Two thousand samples of 300 s stay inside +/- 25%."""
+        for _ in range(2000):
+            waited = runner._spread(300)
+            self.assertIsInstance(waited, int)
+            self.assertGreaterEqual(waited, 225)
+            self.assertLessEqual(waited, 375)
+
     def test_the_wait_is_announced_on_stderr(self):
         script = Script((409, {"leaseId": HELD, "error": "lease already held"}), (204, None))
         sleeps = Sleeps(2)
