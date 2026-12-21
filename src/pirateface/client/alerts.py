@@ -85,12 +85,14 @@ def flush_to_disk(h, timeout=30):
             raise TimeoutError("libtorrent didn't confirm the file was written to disk")
 
 
-def resume_data(h, timeout=10):
-    """Bencoded resume data, so a re-added handle trusts what is already on disk instead of re-hashing it."""
+def resume_data(h, timeout=10, flags=0):
+    """Bencoded resume data, so a re-added handle trusts what is already on disk instead of re-hashing it.
+
+    flags is passed through to save_resume_data. Callers that omit it keep the previous behavior."""
     key = _key(h)
     with _resume_cv:
         _resume.pop(key, None)
-        h.save_resume_data()
+        h.save_resume_data(flags)
         if not _resume_cv.wait_for(lambda: key in _resume, timeout):
             return None
         return _resume.pop(key)

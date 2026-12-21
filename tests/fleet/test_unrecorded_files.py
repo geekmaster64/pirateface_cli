@@ -13,6 +13,7 @@ from pirateface.fleet import apply, runner
 from pirateface.fleet.plan import Plan, PlanFile, PlanModel
 from pirateface.fleet.store import (
     MANIFEST,
+    RESUME_DIR,
     HeldFile,
     Store,
     allocated_bytes,
@@ -102,6 +103,12 @@ class UnrecordedFilesCountTests(unittest.TestCase):
         self.assertEqual(unrecorded(self.fleet, held.entries), [orphan_parts])
 
     def test_manifest_is_not_unrecorded(self):
+        held = _store(self.fleet, _held())
+        self.assertEqual(unrecorded(self.fleet, held.entries), [])
+        self.assertEqual(occupied_bytes(self.fleet, held.entries), 10 * BLOCK)
+
+    def test_resume_data_is_not_unrecorded(self):
+        _write(self.fleet / RESUME_DIR / f"{A}.json", 1)
         held = _store(self.fleet, _held())
         self.assertEqual(unrecorded(self.fleet, held.entries), [])
         self.assertEqual(occupied_bytes(self.fleet, held.entries), 10 * BLOCK)

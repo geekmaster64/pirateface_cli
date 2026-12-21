@@ -22,6 +22,7 @@ STAGE = (
     ".building"  # pf work --seed keeps each worker's unfinished files in files/ here, with the .torrent once submitted
 )
 LOCK_SLOTS = 64  # Windows has no shared lock: a sharing process takes one of these bytes, an exclusive one takes all
+RESUME_DIR = "resume"  # saved libtorrent resume data; not a torrent folder and not an unrecorded leftover
 
 
 class StoreError(Exception):
@@ -183,8 +184,8 @@ _MANIFEST_TEMP = re.compile(r"\.[0-9a-f]{32}\.part")  # write_bytes' temp file f
 
 def _files_not_held(fleet_dir, entries):
     """Every regular file under the Smart Seeding directory that no entry's file_path names, except the
-    manifest, the node identity file, the lock file and the manifest's temp file. Symlinks are skipped: their
-    bytes live elsewhere."""
+    manifest, the node identity file, the lock file, the manifest's temp file, and saved resume data.
+    Symlinks are skipped: their bytes live elsewhere."""
     root = Path(fleet_dir)
     if not root.is_dir():
         return []
@@ -193,6 +194,8 @@ def _files_not_held(fleet_dir, entries):
     for path in root.rglob("*"):
         if path.is_symlink() or not path.is_file():
             continue
+        if path.relative_to(root).parts[0] == RESUME_DIR:
+            continue  # resume data is this command's, not a leftover a startup cleanup may delete
         if path.parent == root and (
             path.name in (MANIFEST, NODE_FILE, LOCK_FILE) or _MANIFEST_TEMP.fullmatch(path.name)
         ):

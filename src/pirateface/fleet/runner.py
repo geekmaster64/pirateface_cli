@@ -7,6 +7,7 @@ import contextlib
 import dataclasses
 import random
 import re
+import signal
 import sys
 import threading
 import time
@@ -21,6 +22,7 @@ from pirateface.client.torrent.session import _get_session
 from pirateface.fleet import apply, heartbeat, plan
 from pirateface.fleet.download import FetchError, _torrent_params, fetch_model
 from pirateface.fleet.node import node_id
+from pirateface.fleet.resume import attach_resume, discard_resume, note_verified, prune_resume, save_resume
 from pirateface.fleet.stats import reporting
 from pirateface.fleet.store import (
     STAGE,
@@ -184,31 +186,74 @@ def _run_locked(args, fleet_dir):
 
 
 def _seed(args, fleet_dir, held, handles, stats, node, name):
-    _resume_held(fleet_dir, held, handles)
-    plan_box = {}
-    live = _RateSnapshot(handles, plan_box)
-    heartbeat.send(args.budget, held.entries, live, node, name)  # the first beat, before the first plan
-    heartbeat.start(args.budget, held, live, node, name)
+    # systemd stops this service with SIGTERM, and Python does not run atexit handlers on that signal.
+    # Resume data is saved from finally. A second signal during the save is ignored so the write can finish.
+    state = {"stopping": False}
+    previous = _install_stop(state)
     try:
-        current = plan.fetch(args.budget, held.held_roots(), node, name)
-    except plan.Unavailable as e:
-        sys.exit(f"error: {e}")
-    plan_box["plan"] = current
-    ui.aligned(
-        [
-            ("smart-seed", "pledged " + ui.gb(args.budget) + f" in {fleet_dir}"),
-            ("plan", f"{len(current.models)} models, {ui.gb(current.allocated_bytes)} allocated"),
-            ("holding", f"{len(held.entries)} files"),
-        ]
-    )
-    _loop(args, fleet_dir, held, current, handles, live, plan_box, stats, node, name)
+        try:
+            prune_resume(fleet_dir, held)
+            _resume_held(fleet_dir, held, handles)
+            note_verified(fleet_dir, handles)
+            plan_box = {}
+            live = _RateSnapshot(handles, plan_box)
+            heartbeat.send(args.budget, held.entries, live, node, name)  # the first beat, before the first plan
+            heartbeat.start(args.budget, held, live, node, name)
+            try:
+                current = plan.fetch(args.budget, held.held_roots(), node, name)
+            except plan.Unavailable as e:
+                sys.exit(f"error: {e}")
+            plan_box["plan"] = current
+            ui.aligned(
+                [
+                    ("smart-seed", "pledged " + ui.gb(args.budget) + f" in {fleet_dir}"),
+                    ("plan", f"{len(current.models)} models, {ui.gb(current.allocated_bytes)} allocated"),
+                    ("holding", f"{len(held.entries)} files"),
+                ]
+            )
+            _loop(args, fleet_dir, held, current, handles, live, plan_box, stats, node, name)
+        except KeyboardInterrupt:
+            raise SystemExit(0) from None
+    finally:
+        state["stopping"] = True
+        try:
+            save_resume(fleet_dir, held, handles)
+        except Exception as e:
+            print(f"[pirateface] smart-seed: could not save resume data: {e}", file=sys.stderr)
+        _restore_signals(previous)
+
+
+def _install_stop(state):
+    previous = {}
+
+    def _stop(_signum, _frame):
+        if state["stopping"]:
+            return
+        state["stopping"] = True
+        raise SystemExit(0)
+
+    try:
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            previous[sig] = signal.signal(sig, _stop)
+    except Exception:
+        _restore_signals(previous)
+        raise
+    return previous
+
+
+def _restore_signals(previous):
+    for sig, handler in previous.items():
+        with contextlib.suppress(Exception):
+            signal.signal(sig, handler)
 
 
 def _loop(args, fleet_dir, held, current, handles, live, plan_box, stats, node, name):
     backoff = BACKOFF_START
     while True:
         try:
+            note_verified(fleet_dir, handles)
             _apply(args.budget, current, fleet_dir, held, handles, stats)
+            note_verified(fleet_dir, handles)
             if stats:
                 stats.phase("refreshing")
             nxt = plan.fetch(args.budget, held.held_roots(), node, name)
@@ -247,6 +292,7 @@ def _apply(budget_bytes, current, fleet_dir, held, handles, stats=None):
     """One plan applied: prune entries whose files are gone, evict only what frees space for named
     higher-priority files, fetch the missing files, and record what was placed."""
     held.entries = [entry for entry in held.entries if on_disk(fleet_dir, entry)]
+    prune_resume(fleet_dir, held)
     _demote_unverified(fleet_dir, held, handles)
     decision = apply.decide(current, held.entries, budget_bytes, fleet_dir, built_here(fleet_dir, held.entries))
     if stats:
@@ -330,15 +376,19 @@ def _handle_unrecorded(fleet_dir, held, mode):
 
 
 def _resume_held(fleet_dir, held, handles):
-    """After a restart: add every held torrent back to the session so its files seed again. libtorrent checks
-    them in the background, outside any stall timer, and _demote_unverified acts on the result. A torrent the
-    site serves no .torrent for is added by magnet without waiting: once a peer sends its metadata, libtorrent
-    checks the files on disk and seeds what verifies."""
+    """After a restart: add every held torrent back to the session so its files seed again.
+
+    A clean stop leaves resume data beside the manifest. When every file that data names still has the same
+    size and modification time, the torrent is re-added from it and libtorrent does not read the files again.
+    Anything else is checked in the background, outside any stall timer, and _demote_unverified acts on the
+    result. A torrent the site serves no .torrent for is added by magnet without waiting: once a peer sends
+    its metadata, libtorrent checks the files on disk and seeds what verifies.
+    """
     repos = {}
     for entry in held.entries:
         if not entry.partial and entry.infohash not in handles and on_disk(fleet_dir, entry):
             repos.setdefault(entry.infohash, entry.repo_id)
-    added = 0
+    added = trusted = 0
     for infohash, repo_id in repos.items():
         try:
             atp = _torrent_params(
@@ -356,10 +406,25 @@ def _resume_held(fleet_dir, held, handles):
                 continue
         atp.save_path = str(torrent_dir(fleet_dir, infohash))
         atp.flags |= lt.torrent_flags.default_dont_download
+        # Resume data is folded in only after the .torrent is known, so its files can be matched first.
+        # The returned params are read_resume_data's object, so its hash trees are added with the piece lists.
+        resumed = attach_resume(atp, fleet_dir, infohash, held.entries)
+        if resumed is not None:
+            atp = resumed
+            trusted += 1
         h = _get_session().add_torrent(atp)
         handles[infohash] = h
         added += 1
-    if added:
+        if resumed is not None:
+            note_verified(fleet_dir, {infohash: h})
+    if added and trusted == added:
+        print(f"[pirateface] smart-seed: re-added {added} held torrents from saved resume data")
+    elif added and trusted:
+        print(
+            f"[pirateface] smart-seed: re-added {added} held torrents; "
+            f"{trusted} from saved resume data, {added - trusted} being checked"
+        )
+    elif added:
         print(f"[pirateface] smart-seed: re-added {added} held torrents; libtorrent is checking their files")
 
 
@@ -406,6 +471,7 @@ def _evict(entry, fleet_dir, held, handles):
         file_path(fleet_dir, entry).unlink()
         print(f"[pirateface] smart-seed: evicted {entry.repo_id} {entry.path} ({ui.gb(entry.size_bytes)})")
     if not any(other.infohash == entry.infohash for other in held.entries):
+        discard_resume(fleet_dir, entry.infohash)
         handle = handles.pop(entry.infohash, None)
         if handle is not None:
             with contextlib.suppress(Exception):
@@ -439,7 +505,7 @@ def _fetch(job, fleet_dir, held, handles, stats=None):
         placed = getattr(e, "placed", ())
         partials = getattr(e, "partials", ())
     if not name:
-        _release_if_unheld(model.infohash, held, handles)
+        _release_if_unheld(fleet_dir, model.infohash, held, handles)
         return
     for file in placed:
         held.entries = [
@@ -472,14 +538,15 @@ def _fetch(job, fleet_dir, held, handles, stats=None):
             )
         )
     if failed:
-        _release_if_unheld(model.infohash, held, handles)
+        _release_if_unheld(fleet_dir, model.infohash, held, handles)
 
 
-def _release_if_unheld(infohash, held, handles):
+def _release_if_unheld(fleet_dir, infohash, held, handles):
     """Drop a failed fetch's torrent from the session when nothing of it is held. A stalled handle otherwise stays
     for the life of the process with the merkle trees libtorrent allocated for it; the next fetch adds it again."""
     if any(entry.infohash == infohash for entry in held.entries):
         return
+    discard_resume(fleet_dir, infohash)
     h = handles.pop(infohash, None)
     if h is not None:
         with contextlib.suppress(Exception):
