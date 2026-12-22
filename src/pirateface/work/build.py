@@ -140,8 +140,9 @@ def build(
     repo, revision = job["repoId"], job["revision"]
     files = checkpoint.sorted_files(job["files"])
     total = sum(f["size"] for f in files)
-    # The encoded length is fixed by this list. Refuse before any download when the torrent cannot
-    # be uploaded; a list at or under the limit is hashed, and the check after the build still runs.
+    # The encoded length is a lower bound on this list. Refuse before any download only when the
+    # torrent is certain not to fit; a list at or under the limit is hashed, and the check after the
+    # build still runs.
     if trackers and user.torrent_oversize(hybrid.encoded_size(packing_name(repo, revision), files, trackers)):
         raise WorkError(f"{repo}: {TORRENT_OVERSIZE_MESSAGE}")
     plen, have_proofs = hybrid.piece_length(total), blocks is not None

@@ -97,6 +97,23 @@ class Folder(unittest.TestCase):
         data, _v1, _v2 = hybrid.build(self.root, TRACKERS)
         self.assertEqual(hybrid.encoded_size(self.root.name, self.listed(), TRACKERS), len(data))
 
+    def test_encoded_size_of_two_identical_files_matches_the_torrent(self):
+        """Identical files larger than one piece share one piece layer, so the bound counts it once."""
+        size = (1 << 18) + 1000
+        self.write("a.gguf", size)
+        self.write("b.gguf", size)
+        data, _v1, _v2 = hybrid.build(self.root, TRACKERS)
+        self.assertGreater(size, hybrid.piece_length(size * 2))
+        self.assertEqual(hybrid.encoded_size(self.root.name, self.listed(), TRACKERS), len(data))
+
+    def test_encoded_size_of_same_sized_different_files_is_short(self):
+        """Different bytes of one size need two piece layers. The bound counts one and stays under."""
+        size = (1 << 18) + 1000
+        self.write("a.gguf", size, byte=b"A")
+        self.write("b.gguf", size, byte=b"B")
+        data, _v1, _v2 = hybrid.build(self.root, TRACKERS)
+        self.assertLess(hybrid.encoded_size(self.root.name, self.listed(), TRACKERS), len(data))
+
     def test_a_file_that_does_not_fill_a_piece_gets_zero_padding(self):
         """BEP 47: every file but the last starts on a piece boundary, or its pieces mangle its neighbour's."""
         self.write("a.bin", 5000)

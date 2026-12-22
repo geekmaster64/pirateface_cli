@@ -1,15 +1,19 @@
 """A file list that cannot be uploaded is given back before any file is read.
 
-The length comes from the file list alone. A list at or under the limit must still be hashed: refusing
-one that would have fit is worse than hashing an oversized one and catching it afterwards.
+The length is a lower bound from the file list alone: files of the same size share one piece layer.
+A list whose bound is already over the limit is refused. A list at or under the limit must still be
+hashed, because the real torrent can be larger when same-sized files differ. Refusing one that would
+have fit is worse than hashing an oversized one and catching it afterwards.
 """
 
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 from pirateface.config import MAX_UPLOAD_BYTES, TORRENT_OVERSIZE_MESSAGE
 from pirateface.seed import hybrid
-from pirateface.work import build
+from pirateface.work import build, checkpoint
 from pirateface.work.errors import WorkError
 
 TRACKERS = ["udp://tracker.test:6969/announce"]
@@ -20,6 +24,10 @@ def _job(files):
 
 
 class OversizeBeforeHashTests(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(checkpoint, "STATE_FILE", root / "work-lease.json"))
+
     def test_a_list_over_the_upload_limit_is_refused_before_download(self):
         files = [{"path": f"f/{i:05d}.bin", "size": 1} for i in range(30_000)]
         self.assertGreater(hybrid.encoded_size("org--Wide@aaaaaaaaaaaa", files, TRACKERS), MAX_UPLOAD_BYTES)

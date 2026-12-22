@@ -62,10 +62,12 @@ def blocks_per_piece(plen):
 
 
 def encoded_size(name, files, trackers):
-    """How many bytes the hybrid torrent of these files will be, before any of them is hashed.
+    """A lower bound on the hybrid torrent's length, before any file is hashed.
 
-    Piece hashes, pieces roots and piece layers are fixed width, so the length depends only on the
-    paths, the sizes and the trackers. It is the length the upload check sees after the build.
+    Piece hashes are fixed width. Files of the same size share one piece-layer entry, which is what
+    identical files do and what different files of one size do not. The length is exact when every
+    file has its own size, and short when two files share a size. A job is refused only when this
+    bound is already over the upload limit.
     files: mappings with "path" and "size", in any order.
     """
     ordered = sorted(files, key=lambda f: torrent_order(f["path"].split("/")))
@@ -74,9 +76,9 @@ def encoded_size(name, files, trackers):
     padded = len(ordered) > 1
     tree, listed, layers = {}, [], {}
     pad_index = pieces = 0
-    for index, item in enumerate(ordered):
+    for item in ordered:
         size, parts = item["size"], item["path"].split("/")
-        root, layer = _sized_hashes(size, plen, index)
+        root, layer = _sized_hashes(size, plen)
         pad_index = _file_entries(listed, tree, layers, parts, size, root, layer, plen, pad_index, padded)
         if size:
             pieces += -(-size // plen)  # one v1 hash per piece, including a short last piece
@@ -84,12 +86,12 @@ def encoded_size(name, files, trackers):
     return len(data)
 
 
-def _sized_hashes(size, plen, index):
-    """A pieces root and piece layer of the width this file will have. The bytes are placeholders:
-    only their length is part of the encoded torrent."""
+def _sized_hashes(size, plen):
+    """A pieces root and piece layer of the width this file will have. The root comes from the size,
+    so files of one size share a layer. The bytes are placeholders: only their length is encoded."""
     if not size:
         return b"", b""
-    root = index.to_bytes(32, "big")
+    root = size.to_bytes(32, "big")
     if size <= plen:
         return root, b""  # a file of one piece or less stores a root and no piece layer
     return root, b"\x00" * (32 * -(-size // plen))
