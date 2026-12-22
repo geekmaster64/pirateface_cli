@@ -20,11 +20,11 @@ from pirateface.client.files import files_in
 from pirateface.client.torrent.session import _get_session
 from pirateface.fleet import heartbeat, store
 from pirateface.fleet.node import node_id
+from pirateface.fleet.rates import RateSnapshot
 from pirateface.fleet.runner import (
     _checked,
     _demote_unverified,
     _file_indexes,
-    _RateSnapshot,
     _resume_held,
     fleet_dir_of,
 )
@@ -102,7 +102,7 @@ class Keeper:
         self.finish()
         self.tidy()
         _resume_held(self.fleet_dir, self.held, self.handles)
-        beat = _RateSnapshot(self.handles), node_id(self.fleet_dir), self.name
+        beat = RateSnapshot(self.handles), node_id(self.fleet_dir), self.name
         heartbeat.send(self.budget, self.entries, *beat)
         heartbeat.start(self.budget, self, *beat)
 

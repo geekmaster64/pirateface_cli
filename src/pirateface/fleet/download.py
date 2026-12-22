@@ -90,36 +90,45 @@ def _partial_size(path, verified_bytes):
     return size
 
 
-def fetch_model(model, files, fleet_dir, handles):
-    """Download the model's selected files into the Smart Seeding directory; the shared session seeds them from
-    there. `handles` maps infohash to the open handle, so several models on one swarm share it. Returns
-    (the torrent's folder name under the Smart Seeding directory, the files placed). Raises FetchError when this
-    cycle cannot get every byte; files already on disk from an earlier attempt are re-checked by
-    libtorrent, not rewritten, and a mid-download failure carries the files that did arrive."""
+def _open_handle(model, fleet_dir, handles):
+    """The open handle for this model, adding its torrent when none is held, and whether this call added it."""
     h = handles.get(model.infohash)
-    created = h is None
-    if created:
-        atp = _torrent_params(model)
-        atp.save_path = str(store.torrent_dir(fleet_dir, model.infohash))
-        atp.flags |= lt.torrent_flags.default_dont_download
-        h = _get_session().add_torrent(atp)
-        handles[model.infohash] = h
-    if created or not h.status().has_metadata:
+    if h is not None:
+        return h, False
+    atp = _torrent_params(model)
+    atp.save_path = str(store.torrent_dir(fleet_dir, model.infohash))
+    atp.flags |= lt.torrent_flags.default_dont_download
+    h = _get_session().add_torrent(atp)
+    handles[model.infohash] = h
+    return h, True
 
-        def _no_metadata():
-            if created:
-                _get_session().remove_torrent(h)
-                handles.pop(model.infohash, None)
-            raise FetchError(f"{model.repo_id}: no peer sent the file list in time")
 
-        _wait_until(lambda: h.status().has_metadata, config.METADATA_TIMEOUT, _no_metadata, sleep=0.2)
-    ti = h.torrent_file()
+def _wait_for_metadata(model, h, created, handles):
+    """Wait for the file list; a timeout removes the torrent only when this call added it."""
+    if not created and h.status().has_metadata:
+        return
+
+    def _no_metadata():
+        if created:
+            _get_session().remove_torrent(h)
+            handles.pop(model.infohash, None)
+        raise FetchError(f"{model.repo_id}: no peer sent the file list in time")
+
+    _wait_until(lambda: h.status().has_metadata, config.METADATA_TIMEOUT, _no_metadata, sleep=0.2)
+
+
+def _refuse_unsafe(model, h, ti, handles):
+    """Refuse a torrent with unsafe files; the refusal always removes the torrent and its handle."""
     try:
         files_in(lt.bdecode(ti.info_section()))  # the refusal every download path shares
     except Unsafe as e:
         _get_session().remove_torrent(h)
         handles.pop(model.infohash, None)
         raise FetchError(f"{model.repo_id}: {e}") from e
+
+
+def _match_plan_files(model, files, ti):
+    """Pair each plan file with its torrent file index, skipping files the torrent does not name."""
     pairs = []
     for file in files:
         i = _file_index(ti, file.path)
@@ -129,6 +138,11 @@ def fetch_model(model, files, fleet_dir, handles):
         pairs.append((file, i))
     if not pairs:
         raise FetchError(f"{model.repo_id}: none of the plan's files are in its torrent")
+    return pairs
+
+
+def _prioritise(model, h, ti, pairs):
+    """Prioritise the plan's files and pieces, and return their indices and total size."""
     indices = [i for _, i in pairs]
     wanted = [0] * ti.num_files()
     for i in indices:
@@ -137,6 +151,49 @@ def fetch_model(model, files, fleet_dir, handles):
     h.prioritize_pieces(_pieces_for(ti, indices))
     total = sum(ti.files().file_size(i) for i in indices)
     ui.banner(model.repo_id, len(indices), total, "the Smart Seeding plan")
+    return indices, total
+
+
+def _stall_error(model, fleet_dir, h, ti, pairs, cause):
+    """Build the FetchError for a stalled fetch, recording the files already whole and the partials on disk."""
+    # Unprioritize the rest first: a stalled handle left at priority 4 keeps requesting and buffering
+    # partial pieces in anonymous RAM across plan rotations.
+    with contextlib.suppress(Exception):
+        h.prioritize_files([0] * ti.num_files())
+        h.prioritize_pieces([0] * ti.num_pieces())
+    progress = h.file_progress(lt.torrent_handle.piece_granularity)
+    fs = ti.files()
+    placed = tuple(file for file, i in pairs if progress[i] >= fs.file_size(i))
+    placed_paths = {file.path for file in placed}
+    partials = []
+    # A file still being checked has unknown bytes, not partial ones: record nothing for it this cycle.
+    checking = h.status().state in _CHECKING
+    for file, i in [] if checking else pairs:
+        if file.path in placed_paths:
+            continue
+        partial_file = store.torrent_dir(fleet_dir, model.infohash) / ti.name() / file.path
+        size = _partial_size(partial_file, progress[i])
+        if size > 0:
+            partials.append((file, size))
+    error = FetchError(f"{model.repo_id}: {cause}; {len(placed)} of {len(pairs)} files are on disk")
+    error.torrent_name = ti.name()
+    error.placed = placed
+    error.partials = tuple(partials)
+    return error
+
+
+def fetch_model(model, files, fleet_dir, handles):
+    """Download the model's selected files into the Smart Seeding directory; the shared session seeds them from
+    there. `handles` maps infohash to the open handle, so several models on one swarm share it. Returns
+    (the torrent's folder name under the Smart Seeding directory, the files placed). Raises FetchError when this
+    cycle cannot get every byte; files already on disk from an earlier attempt are re-checked by
+    libtorrent, not rewritten, and a mid-download failure carries the files that did arrive."""
+    h, created = _open_handle(model, fleet_dir, handles)
+    _wait_for_metadata(model, h, created, handles)
+    ti = h.torrent_file()
+    _refuse_unsafe(model, h, ti, handles)
+    pairs = _match_plan_files(model, files, ti)
+    indices, total = _prioritise(model, h, ti, pairs)
     try:
         _wait_download(
             h,
@@ -149,30 +206,7 @@ def fetch_model(model, files, fleet_dir, handles):
         )
     except (RuntimeError, TimeoutError) as e:
         # A stall or an error mid-download: whatever is already whole stays on disk and is recorded, so
-        # the next attempt re-checks it instead of starting over. Unprioritize the rest first: a stalled
-        # handle left at priority 4 keeps requesting and buffering partial pieces in anonymous RAM across
-        # plan rotations.
-        with contextlib.suppress(Exception):
-            h.prioritize_files([0] * ti.num_files())
-            h.prioritize_pieces([0] * ti.num_pieces())
-        progress = h.file_progress(lt.torrent_handle.piece_granularity)
-        fs = ti.files()
-        placed = tuple(file for file, i in pairs if progress[i] >= fs.file_size(i))
-        placed_paths = {file.path for file in placed}
-        partials = []
-        # A file still being checked has unknown bytes, not partial ones: record nothing for it this cycle.
-        checking = h.status().state in _CHECKING
-        for file, i in [] if checking else pairs:
-            if file.path in placed_paths:
-                continue
-            partial_file = store.torrent_dir(fleet_dir, model.infohash) / ti.name() / file.path
-            size = _partial_size(partial_file, progress[i])
-            if size > 0:
-                partials.append((file, size))
-        error = FetchError(f"{model.repo_id}: {e}; {len(placed)} of {len(pairs)} files are on disk")
-        error.torrent_name = ti.name()
-        error.placed = placed
-        error.partials = tuple(partials)
-        raise error from e
+        # the next attempt re-checks it instead of starting over.
+        raise _stall_error(model, fleet_dir, h, ti, pairs, e) from e
     alerts.flush_to_disk(h)
     return ti.name(), tuple(file for file, _ in pairs)

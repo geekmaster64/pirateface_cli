@@ -52,7 +52,8 @@ def ensure_public_repo(repo, revision):
         _, data = _http_request_json(url, TIMEOUT, headers=headers, policy=SAME_HOST_AUTH)
     except urllib.error.HTTPError as e:
         raise WorkUnreachable(
-            f"could not verify {repo} is public (HTTP {e.code}); refusing to stream unverified"
+            f"could not verify {repo} is public (HTTP {e.code}); refusing to stream unverified",
+            status=e.code,
         ) from e
     except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException, ValueError) as e:
         raise WorkUnreachable(f"could not verify {repo} is public ({e}); refusing to stream unverified") from e

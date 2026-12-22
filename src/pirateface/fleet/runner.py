@@ -17,11 +17,12 @@ from types import SimpleNamespace
 import libtorrent as lt
 
 from pirateface import config, ui
-from pirateface.client.files import Unsafe, _file_index, _relative, files_in
+from pirateface.client.files import Unsafe, _relative, files_in
 from pirateface.client.torrent.session import _get_session
 from pirateface.fleet import apply, heartbeat, plan
 from pirateface.fleet.download import FetchError, _torrent_params, fetch_model
 from pirateface.fleet.node import node_id
+from pirateface.fleet.rates import RateSnapshot
 from pirateface.fleet.resume import attach_resume, discard_resume, note_verified, prune_resume, save_resume
 from pirateface.fleet.stats import reporting
 from pirateface.fleet.store import (
@@ -49,101 +50,6 @@ JITTER = 0.25
 BACKOFF_START = 60  # the first pause after a failed fetch or apply; doubles to the cap
 BACKOFF_CAP = 30 * 60
 ASK_SECONDS = 120  # the startup question about unrecorded files; no answer keeps them
-
-
-class _RateSnapshot:
-    """Live per-file transfer rates and download progress for the heartbeat: reads h.status() for each open
-    handle and maps (infohash, path) to (upload_bps, download_bps) plus a per-file progress in [0.0, 1.0],
-    plus the aggregate download rate. A handle that is gone, mid-removal, or unreadable is just absent from
-    the snapshot. Held files and the selected-but-still-downloading files the current plan names are listed;
-    held files win the dedup over plan files. Upload is split equally across the listed files, download
-    equally across the still-incomplete ones (0 when all are complete); the remainder lands on the first
-    files, so the per-file sums match the handle totals. The current plan lives in plan_box (a dict with a
-    "plan" key), updated by the loop on every rotation."""
-
-    def __init__(self, handles, plan_box=None):
-        self._handles = handles
-        self._plan_box = plan_box if plan_box is not None else {}
-        self._lock = threading.Lock()
-
-    def __call__(self, entries):
-        with self._lock:
-            handles = dict(self._handles)
-            current_plan = self._plan_box.get("plan")
-        rates = {}
-        live_progress = {}
-        pending = []
-        total_download = 0
-        held_by_hash = {}
-        for entry in entries:
-            held_by_hash.setdefault(entry.infohash, []).append(entry)
-        plan_by_hash = {}
-        plan_paths = {}
-        if current_plan is not None:
-            for model in current_plan.models:
-                for plan_file in model.files:
-                    plan_by_hash.setdefault(model.infohash, []).append(plan_file)
-                    plan_paths.setdefault(model.infohash, set()).add(plan_file.path)
-        for infohash, handle in handles.items():
-            try:
-                status = handle.status()
-                torrent = handle.torrent_file()
-                torrent_files = torrent.files()
-                raw_progress = handle.file_progress(lt.torrent_handle.piece_granularity)
-                up_total = int(status.upload_rate)
-                down_total = int(status.download_rate)
-            except Exception:  # noqa: S112 - a beat must never fail the node
-                continue
-            held = []
-            seen_paths = set()
-            for entry in held_by_hash.get(infohash, []):
-                if entry.path in seen_paths:
-                    continue
-                seen_paths.add(entry.path)
-                index = _file_index(torrent, entry.path)
-                if index is not None:
-                    held.append((entry, index))
-            held_paths = {entry.path for entry, _i in held}
-            plan_files = []
-            for plan_file in plan_by_hash.get(infohash, []):
-                if plan_file.path in held_paths:
-                    continue  # held files win the dedup: a held file is already listed
-                index = _file_index(torrent, plan_file.path)
-                if index is not None:
-                    plan_files.append((plan_file, index))
-            if not held and not plan_files:
-                continue
-            total_download += down_total
-            listed = [(entry.path, index) for entry, index in held] + [(pf.path, i) for pf, i in plan_files]
-            base_up, extra_up = divmod(up_total, len(listed))
-            up_by_path = {}
-            per_file_progress = {}
-            incomplete = []
-            for path, i in listed:
-                size = torrent_files.file_size(i)
-                p = 1.0 if size == 0 else min(1.0, max(0.0, raw_progress[i] / size))
-                per_file_progress[path] = p
-                if p < 1.0:
-                    incomplete.append(path)
-            base_down, extra_down = divmod(down_total, len(incomplete)) if incomplete else (0, 0)
-            down_by_path = {}
-            for j, path in enumerate(incomplete):
-                down_by_path[path] = base_down + (1 if j < extra_down else 0)
-            for k, (path, _i) in enumerate(listed):
-                up_by_path[path] = base_up + (1 if k < extra_up else 0)
-            for entry, _i in held:
-                key = (infohash, entry.path)
-                rates[key] = (up_by_path[entry.path], down_by_path.get(entry.path, 0))
-                # a held file the plan does not name is complete and still reports 1.0
-                live_progress[key] = (
-                    per_file_progress[entry.path] if entry.path in plan_paths.get(infohash, set()) else 1.0
-                )
-            for plan_file, _i in plan_files:
-                key = (infohash, plan_file.path)
-                rates[key] = (up_by_path[plan_file.path], down_by_path.get(plan_file.path, 0))
-                live_progress[key] = per_file_progress[plan_file.path]
-                pending.append(SimpleNamespace(path=plan_file.path, file_root=plan_file.file_root, infohash=infohash))
-        return rates, live_progress, total_download, pending
 
 
 def fleet_dir_of(args):
@@ -196,7 +102,7 @@ def _seed(args, fleet_dir, held, handles, stats, node, name):
             _resume_held(fleet_dir, held, handles)
             note_verified(fleet_dir, handles)
             plan_box = {}
-            live = _RateSnapshot(handles, plan_box)
+            live = RateSnapshot(handles, plan_box)
             heartbeat.send(args.budget, held.entries, live, node, name)  # the first beat, before the first plan
             heartbeat.start(args.budget, held, live, node, name)
             try:
@@ -478,6 +384,27 @@ def _evict(entry, fleet_dir, held, handles):
                 _get_session().remove_torrent(handle)
 
 
+def _record_fetched(held, model, name, placed, partials):
+    """Record the files a fetch placed, then its partials, moving each re-recorded file to the end."""
+    records = [(file, file.size_bytes, False) for file in placed]
+    records.extend((file, size, True) for file, size in partials)
+    for file, size_bytes, partial in records:
+        held.entries = [
+            entry for entry in held.entries if not (entry.infohash == model.infohash and entry.path == file.path)
+        ]
+        held.entries.append(
+            HeldFile(
+                path=file.path,
+                file_root=file.file_root,
+                infohash=model.infohash,
+                repo_id=model.repo_id,
+                torrent_name=name,
+                size_bytes=size_bytes,
+                partial=partial,
+            )
+        )
+
+
 def _fetch(job, fleet_dir, held, handles, stats=None):
     """Download one model's missing files, then record them. A model whose bytes did not arrive keeps
     whatever files did: libtorrent re-checks them on the next attempt instead of starting over. Placed
@@ -488,55 +415,19 @@ def _fetch(job, fleet_dir, held, handles, stats=None):
         name, placed = fetch_model(model, job.files, fleet_dir, handles)
         partials = ()
         failed = False
-    except FetchError as e:
+    except (FetchError, RuntimeError, TimeoutError, OSError) as e:
+        failed = True
         if stats:
             stats.failed(e)
-        print(f"[pirateface] smart-seed: {e}; its held files are kept, asking again later")
-        failed = True
-        name = getattr(e, "torrent_name", None)
-        placed = getattr(e, "placed", ())
-        partials = getattr(e, "partials", ())
-    except (RuntimeError, TimeoutError, OSError) as e:
-        if stats:
-            stats.failed(e)
-        print(f"[pirateface] smart-seed: {model.repo_id}: {e}; its held files are kept, asking again later")
-        failed = True
+        prefix = "" if isinstance(e, FetchError) else f"{model.repo_id}: "
+        print(f"[pirateface] smart-seed: {prefix}{e}; its held files are kept, asking again later")
         name = getattr(e, "torrent_name", None)
         placed = getattr(e, "placed", ())
         partials = getattr(e, "partials", ())
     if not name:
         _release_if_unheld(fleet_dir, model.infohash, held, handles)
         return
-    for file in placed:
-        held.entries = [
-            entry for entry in held.entries if not (entry.infohash == model.infohash and entry.path == file.path)
-        ]
-        held.entries.append(
-            HeldFile(
-                path=file.path,
-                file_root=file.file_root,
-                infohash=model.infohash,
-                repo_id=model.repo_id,
-                torrent_name=name,
-                size_bytes=file.size_bytes,
-                partial=False,
-            )
-        )
-    for file, actual in partials:
-        held.entries = [
-            entry for entry in held.entries if not (entry.infohash == model.infohash and entry.path == file.path)
-        ]
-        held.entries.append(
-            HeldFile(
-                path=file.path,
-                file_root=file.file_root,
-                infohash=model.infohash,
-                repo_id=model.repo_id,
-                torrent_name=name,
-                size_bytes=actual,
-                partial=True,
-            )
-        )
+    _record_fetched(held, model, name, placed, partials)
     if failed:
         _release_if_unheld(fleet_dir, model.infohash, held, handles)
 

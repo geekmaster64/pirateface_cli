@@ -98,7 +98,7 @@ def _lease(key, job, total, name, lease):
         # returns 0, instead of riding out the grace window before streaming.
         time.sleep(2)
         if lease.renew() == 0:
-            raise WorkUnreachable(f"could not reach the site to renew the lease for {job['repoId']}")
+            raise WorkUnreachable(f"could not reach the site to renew the lease for {job['repoId']}", status=0)
     lease.start()
     return lease
 
@@ -127,6 +127,7 @@ def build(
     *,
     saved=None,
     lease=None,
+    report=None,
     threads=1,
     keep=None,
 ):
@@ -160,13 +161,18 @@ def build(
     # All streams contribute to the same lease heartbeat and progress bar.
     progress_lock = threading.Lock()
 
+    def note(n):
+        lease.note(n)
+        if report is not None:
+            report(lease.done, total)
+
     def on_read(n):
         with progress_lock:
-            lease.note(n)
+            note(n)
             progress.update(n)
 
     def on_reuse(n):
-        lease.note(n)
+        note(n)
         ui.work_reuse(progress, n)
 
     def on_end(path, digest, size):

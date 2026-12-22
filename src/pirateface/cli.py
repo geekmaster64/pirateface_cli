@@ -455,7 +455,9 @@ def _main():
         "With --seed --budget SIZE the files are also kept in the Smart Seeding directory and seeded.",
     )
     w.add_argument("--once", action="store_true", help="take one job and exit")
-    w.add_argument(
+    mode = w.add_mutually_exclusive_group()
+    mode.add_argument("--status", action="store_true", help="list local workers and their last activity")
+    mode.add_argument(
         "--allowance",
         action="store_true",
         help="show whether this account can claim work right now and exit; no lease is taken, no worker starts",
@@ -478,7 +480,8 @@ def _main():
         help="with --seed: the Smart Seeding directory, the same one pf smart-seed uses "
         "(default: a fleet subdirectory of the CLI's cache directory)",
     )
-    w.add_argument("--json", action="store_true", help="with --allowance: print the site's answer as JSON")
+    w.add_argument("--json", action="store_true", help="print --allowance or --status as JSON")
+    w.add_argument("--log-json", action="store_true", help="emit worker events as JSON lines on stdout")
     w.add_argument(
         "--hashing-threads",
         type=_hashing_threads,
@@ -492,7 +495,7 @@ def _main():
         action="store_true",
         help="discard this worker's saved piece and file hashes; the lease is kept",
     )
-    w.add_argument(
+    mode.add_argument(
         "--drain", action="store_true", help="stop the local worker selected by --name after its current job"
     )
     w.add_argument(
@@ -624,7 +627,7 @@ def _main():
     if args.cmd == "work" and args.drain:
         from pirateface.work import drain
 
-        if args.once or args.clear_progress or args.allowance or args.json:
+        if args.once or args.clear_progress or args.json or args.log_json:
             sys.exit("error: use --drain alone or with --name")
         try:
             return drain.request(args.name)
@@ -632,8 +635,19 @@ def _main():
             sys.exit(f"error: could not request a drain: {e}")
 
     if args.cmd == "work":
-        if args.json and not args.allowance:
-            sys.exit("error: --json requires --allowance")
+        if args.log_json and (args.status or args.allowance):
+            sys.exit("error: --log-json requires starting a worker")
+        if args.json and not (args.allowance or args.status):
+            sys.exit("error: --json requires --allowance or --status")
+        if args.status:
+            from pirateface.work import control
+
+            if args.once or args.clear_progress:
+                sys.exit("error: --status cannot be used with --once or --clear-progress")
+            try:
+                return control.run(args)
+            except OSError as e:
+                sys.exit(f"error: could not access local worker status: {e}")
         if args.allowance:
             from pirateface.work import allowance
 
@@ -642,6 +656,12 @@ def _main():
             sys.exit("error: --seed and --budget SIZE go together, and --dir needs both")
         from pirateface import work
 
+        if args.log_json:
+            from contextlib import redirect_stdout
+
+            events = sys.stdout
+            with redirect_stdout(sys.stderr):
+                return work.run(args, events=events)
         return work.run(args)
 
     if args.cmd == "smart-seed":

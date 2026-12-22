@@ -86,6 +86,34 @@ When `pf smart-seed` stops cleanly, it saves resume data for torrents that finis
 
 Run `pf <command> --help` for every flag.
 
+### Monitor a worker
+
+```bash
+pf work --name box-1 --log-json   # write JSON events to stdout and human messages to stderr
+pf work --status                  # run in another terminal to see local workers
+pf work --status --name box-1 --json
+```
+
+`--status` reads the local checkpoint directory without an account key or network access. Use `--name` to select one worker. A stopped worker keeps its last snapshot.
+
+`--status --json` prints `{"schema": 1, "lanes": [...]}`. Each item describes one worker. The `active` field tells you whether that run still holds its lock. `--log-json` writes one event per line to stdout, with `"schema": 1` on every event. Human output goes to stderr. Both formats omit account keys, lease IDs and server messages.
+
+Status rows and events share these fields:
+
+| Field | Meaning |
+|---|---|
+| `name`, `repo` | Worker name or `null` for the unnamed worker, and the current repository or `null`. |
+| `phase` | `starting`, `polling` for a job, `resuming` a lease, `verifying` visibility, `hashing`, `submitting`, `idle`, `retrying`, `listed`, `pending` review, `refused`, `unconfirmed` or `failed`. |
+| `updated_at` | Unix time in seconds. Workers report each phase change and update progress about every ten seconds while hashing. |
+| `bytes_done`, `bytes_total` | Bytes processed, including reused hashes, and job size in bytes. Both start at zero. |
+| `retries`, `retry_seconds` | Retry count since the last idle, listed or pending result, and the scheduled wait or `null`. Ordinary failure delays vary by up to 25%. |
+| `error`, `http_status` | `lease_held`, `oversize`, `unreachable`, `work_failed` or `null`. The HTTP status is `null` when unavailable or `0` for a reported connection failure. |
+| `last_result`, `last_repo` | Most recent `listed`, `pending`, `refused` or `unconfirmed` result and its repository. Both start as `null`. |
+
+`refused` means the site rejected the submission. `http_status` gives the response code, for example `422`. `unconfirmed` means the worker could not determine the outcome, as can happen after a lease expires.
+
+With `--once`, errors that normally trigger `retrying` end the run as `failed`. The `error` and `http_status` stay the same and `retry_seconds` is `null`.
+
 ## Seeding what you build
 
 `pf work --seed --budget 500G` keeps the files of each model it builds and seeds them while the next one is built. They go into the Smart Seeding directory (`--dir PATH` to choose it). To seed them again, restart the command, or stop it and run `pf smart-seed` on the same `--dir`.
@@ -149,7 +177,7 @@ A pointer keeps up to 4 torrents, newest first; publishing keeps what others pub
 | `PF_DISABLE` | Set to `1` to turn the download hook off |
 | `PF_HF_FIRST` | `1` = download from Hugging Face first, swarm only when it fails |
 | `PF_NO_BLOCK_PROOFS` | `1` = `pf work`, `submit` and `seed` submit without block proofs (default: they prove random 16 KiB blocks against the torrent's v2 hashes) |
-| `PF_LISTEN` | libtorrent listen interfaces (default `0.0.0.0:0,[::]:0`; `127.0.0.1:0,[::1]:0` when `PF_NO_INCOMING` is set). Always wins over `PF_NO_INCOMING` |
+| `PF_LISTEN` | libtorrent listen interfaces (default `0.0.0.0:0,[::]:0`; `127.0.0.1:0,[::1]:0` when `PF_NO_INCOMING` is set). Always wins over `PF_NO_INCOMING`. Set a fixed port here (for example `0.0.0.0:6881,[::]:6881`) to accept incoming connections |
 | `PF_NO_INCOMING` | `1` = bind localhost only (`127.0.0.1:0,[::1]:0`); explicit `PF_LISTEN` overrides it |
 | `PF_CACHE` | cache directory (default `~/.cache/pirateface`); index shards live here |
 | `PIRATEFACE_SEEDS` | folder for seeded models and links (default `~/pirateface-seeds`) |
@@ -165,7 +193,7 @@ A pointer keeps up to 4 torrents, newest first; publishing keeps what others pub
 | `PF_STALL_TIMEOUT` | seconds of no progress before a download gives up (default 60) |
 | `PF_ONLY_STALL_TIMEOUT` | the stall budget when the swarm is the only path (default 600) |
 
-Downloads use libtorrent's defaults: listen on `0.0.0.0:0,[::]:0` (change via `PF_LISTEN`; bind loopback only via `PF_NO_INCOMING`), DHT peer discovery (LSD is disabled), and uncapped upload while downloading. UPnP and NAT-PMP port mapping are both disabled, and no port is opened for a downloading client.
+The libtorrent session listens on `0.0.0.0:0,[::]:0` by default (change via `PF_LISTEN`; bind loopback only via `PF_NO_INCOMING`), uses DHT peer discovery (LSD is disabled), and uploads without a cap. UPnP and NAT-PMP port mapping are both disabled, so no router port is opened automatically. To accept incoming connections, set a fixed port in `PF_LISTEN` (for example `0.0.0.0:6881,[::]:6881`) and forward that port on your router yourself.
 
 These settings also apply in Hugging Face hook mode, where no CLI flags are parsed: `PF_NO_UPLOAD`, `PF_MAX_UPLOAD_RATE` and `PF_NO_DHT` become the session's defaults, and explicit `pf download` flags still override them. In hook mode the fetched torrent stays open (and seeding) for the life of the Python process with uploads governed by these caps, so a long-running process such as a training run uploads at no limit unless you set one.
 

@@ -76,7 +76,7 @@ class Lease:
             self._grace = self._grace.reset()
             return status
         if strict and status and site.transient(status):
-            raise WorkUnreachable(f"could not confirm lease renewal (HTTP {status})")
+            raise WorkUnreachable(f"could not confirm lease renewal (HTTP {status})", status=status)
         if status == 0 or (not strict and site.transient(status)):
             self._grace = self._grace.unanswered(time.monotonic())
             if self._grace.expired(time.monotonic()):

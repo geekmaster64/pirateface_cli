@@ -129,11 +129,17 @@ def send(budget_bytes, entries, live=None, node_id=None, name=None):
     apart (#426). `live` is a callable entries -> (rates, progress, download_bps, pending); the startup beat
     passes nothing, so it reports 0 / [].
     Partials are not reported: they are not usable files yet.
+    A snapshot that raises is not an outage of the beat. The pledge and the held files are still posted,
+    with zero rates, the same body the startup beat sends. The /seed row is the heartbeat; dropping the
+    POST because one handle could not be read removes the node while seeding continues.
     Never raises: an unreachable site, a refused request, or a malformed body is an outage of the beat,
     not of the node."""
     entries = [entry for entry in entries if not entry.partial]
-    with contextlib.suppress(Exception):
+    try:
         rates, progress, download_bps, pending = live(entries) if live is not None else ({}, {}, 0, [])
+    except Exception:
+        rates, progress, download_bps, pending = {}, {}, 0, []
+    with contextlib.suppress(Exception):
         headers = {"Content-Type": "application/json"}
         key = read_key()
         if key:

@@ -52,6 +52,47 @@ def _partial_checksum(partial):
     return hashlib.sha256(json.dumps(values, separators=(",", ":")).encode()).hexdigest()
 
 
+def _validate_completed_files(done, entries):
+    if len(done) > len(entries) or any(
+        f["path"] != entry[0] or f["size"] != entry[1] for f, entry in zip(done, entries, strict=False)
+    ):
+        raise ValueError("saved files do not match the job")
+    for f, entry in zip(done, entries, strict=False):
+        saved_sha = f.get("sha256")
+        if (
+            not isinstance(saved_sha, str)
+            or len(saved_sha) != 64
+            or any(c not in "0123456789abcdef" for c in saved_sha)
+        ):
+            raise ValueError(f"saved file SHA-256 is malformed for {f['path']}")
+        if entry[2] is not None and saved_sha != entry[2]:
+            raise ValueError(f"saved file SHA-256 does not match the job for {f['path']}")
+
+
+def _validate_partial_file(partial, done, entries, plen):
+    if len(done) >= len(entries) or not isinstance(partial, dict):
+        raise ValueError("invalid partial-file checkpoint")
+    if partial.get("checksum") != _partial_checksum(partial):
+        raise ValueError("partial-file checkpoint checksum does not match")
+    size = partial["offset"]
+    if partial["path"] != entries[len(done)][0] or not isinstance(size, int):
+        raise ValueError("partial file does not match the job")
+    if size <= 0 or size >= entries[len(done)][1] or size % plen:
+        raise ValueError("invalid partial-file offset")
+    if len(bytes.fromhex(partial["v1"])) != (size // plen) * 20:
+        raise ValueError("invalid partial v1 hashes")
+    if len(bytes.fromhex(partial["roots"])) != (size // plen) * 32:
+        raise ValueError("invalid partial v2 roots")
+    if len(bytes.fromhex(partial["sha256"])) != 40:
+        raise ValueError("invalid partial SHA-256 state")
+
+
+def _validate_block_hash_sidecar(name, done, partial, proofs):
+    need = 32 * (sum(ceil_blocks(f["size"]) for f in done) + (partial["offset"] // BLOCK if partial else 0))
+    if proofs and need and blocks_path(name).stat().st_size < need:
+        raise ValueError("saved block hashes are incomplete")
+
+
 def load_progress(job, plen, proofs, name=None):
     """Load completed files and the partial file; discard anything that does not check out.
 
@@ -65,61 +106,30 @@ def load_progress(job, plen, proofs, name=None):
         done = saved["files"]
         expected = _job_key(job, plen, proofs)
         saved_key = saved["job"]
-        if (
-            isinstance(saved_key, list)
-            and len(saved_key) == 4
-            and isinstance(saved_key[0], str)
-            and isinstance(saved_key[1], str)
-            and isinstance(saved_key[2], int)
-            and isinstance(saved_key[3], bool)
-            and isinstance(done, list)
-        ):
-            clear_files(name)
-            print("    Discarded the older file-only checkpoint; progress will be saved in the new format.")
-            return [], None
-        if not isinstance(saved_key, list) or len(saved_key) != 5:
-            raise ValueError("checkpoint version cannot be validated")
-        if (saved_key[0], saved_key[1], saved_key[4]) != (expected[0], expected[1], expected[4]):
-            clear_files(name)
-            print("    Discarded progress for a different model, revision or file list.")
-            return [], None
-        if saved_key != expected or not isinstance(done, list):
-            raise ValueError("checkpoint uses a different piece length or proof configuration")
-        entries = expected[-1]
-        if len(done) > len(entries) or any(
-            f["path"] != entry[0] or f["size"] != entry[1] for f, entry in zip(done, entries, strict=False)
-        ):
-            raise ValueError("saved files do not match the job")
-        for f, entry in zip(done, entries, strict=False):
-            saved_sha = f.get("sha256")
-            if (
-                not isinstance(saved_sha, str)
-                or len(saved_sha) != 64
-                or any(c not in "0123456789abcdef" for c in saved_sha)
+        match saved_key if isinstance(saved_key, list) else None:
+            case [str(), str(), int(), bool()] if isinstance(done, list):
+                clear_files(name)
+                print("    Discarded the older file-only checkpoint; progress will be saved in the new format.")
+                return [], None
+            case [repo_id, revision, _, _, files] if (repo_id, revision, files) != (
+                expected[0],
+                expected[1],
+                expected[4],
             ):
-                raise ValueError(f"saved file SHA-256 is malformed for {f['path']}")
-            if entry[2] is not None and saved_sha != entry[2]:
-                raise ValueError(f"saved file SHA-256 does not match the job for {f['path']}")
+                clear_files(name)
+                print("    Discarded progress for a different model, revision or file list.")
+                return [], None
+            case [_, _, _, _, _]:
+                if saved_key != expected or not isinstance(done, list):
+                    raise ValueError("checkpoint uses a different piece length or proof configuration")
+            case _:
+                raise ValueError("checkpoint version cannot be validated")
+        entries = expected[-1]
+        _validate_completed_files(done, entries)
         partial = saved.get("partial")
         if partial is not None:
-            if len(done) >= len(entries) or not isinstance(partial, dict):
-                raise ValueError("invalid partial-file checkpoint")
-            if partial.get("checksum") != _partial_checksum(partial):
-                raise ValueError("partial-file checkpoint checksum does not match")
-            size = partial["offset"]
-            if partial["path"] != entries[len(done)][0] or not isinstance(size, int):
-                raise ValueError("partial file does not match the job")
-            if size <= 0 or size >= entries[len(done)][1] or size % plen:
-                raise ValueError("invalid partial-file offset")
-            if len(bytes.fromhex(partial["v1"])) != (size // plen) * 20:
-                raise ValueError("invalid partial v1 hashes")
-            if len(bytes.fromhex(partial["roots"])) != (size // plen) * 32:
-                raise ValueError("invalid partial v2 roots")
-            if len(bytes.fromhex(partial["sha256"])) != 40:
-                raise ValueError("invalid partial SHA-256 state")
-        need = 32 * (sum(ceil_blocks(f["size"]) for f in done) + (partial["offset"] // BLOCK if partial else 0))
-        if proofs and need and blocks_path(name).stat().st_size < need:
-            raise ValueError("saved block hashes are incomplete")
+            _validate_partial_file(partial, done, entries, plen)
+        _validate_block_hash_sidecar(name, done, partial, proofs)
         return done, partial
     except (OSError, KeyError, TypeError, ValueError) as e:
         with contextlib.suppress(OSError):

@@ -16,6 +16,7 @@ the API directly, so reaching that needs a seam of its own.
 
 import contextlib
 import io
+import json
 import os
 import pathlib
 import tempfile
@@ -166,6 +167,31 @@ class Loop(unittest.TestCase):
         with self.assertRaises(SystemExit) as raised:
             runner.run(self.args, post=script, sleep=Sleeps(0), trackers_of=lambda key: [])
         self.assertIn("lease already held", str(raised.exception.code))
+
+    def test_once_reports_the_reason_for_failure_without_scheduling_a_retry(self):
+        self.args.once = True
+        self.args.max_size = 1
+        large = {
+            "leaseId": HELD,
+            "repoId": "org/model",
+            "revision": "a" * 40,
+            "files": [{"path": "x.gguf", "size": 2**30 + 1}],
+        }
+        for reply, error, status in (
+            ((409, {"leaseId": HELD}), "lease_held", 409),
+            ((200, large), "oversize", None),
+            ((503, {}), "unreachable", 503),
+            ((0, None), "unreachable", 0),
+        ):
+            with self.subTest(reply=reply):
+                events = io.StringIO()
+                with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
+                    runner.run(
+                        self.args, post=Script(reply), sleep=Sleeps(0), trackers_of=lambda key: [], events=events
+                    )
+                last = json.loads(events.getvalue().splitlines()[-1])
+                self.assertEqual((last["phase"], last["error"], last["http_status"]), ("failed", error, status))
+                self.assertEqual((last["retries"], last["retry_seconds"]), (0, None))
 
     def test_once_exits_clean_when_nothing_is_queued(self):
         self.args.once = True

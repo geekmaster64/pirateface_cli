@@ -172,7 +172,7 @@ For `size > plen`, `piece_roots` has one root per piece:
 
 These live torrents are packed under v1.1, whose `info.name` is `<org>--<repo>@<commit_12>`. Both pad conventions are represented: `DeepNarra/Paham` uses bare `.pad/<len>` and `unsloth/Qwen4-35B-A3B-GGUF` uses indexed `.pad/<n>-<len>`.
 
-Fetch `.torrent` from `https://api.pirateface.co/api/torrents/<v1>.torrent` (`User-Agent: pirateface/0.3.7`).
+Fetch `.torrent` from `https://api.pirateface.co/api/torrents/<v1>.torrent` (`User-Agent: pirateface/0.3.8`).
 
 | Repo @ revision | `name` | Files / pads | `total_size` | `piece length` | v1 (`btih`) / v2 (`btmh`) |
 | --- | --- | --- | --- | --- | --- |

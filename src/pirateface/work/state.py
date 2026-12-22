@@ -88,13 +88,16 @@ def load(name=None):
     return state
 
 
-@contextlib.contextmanager
 def lock(name=None):
     """Exclusively claim a worker checkpoint until this process exits the context.
 
     Keep the lock file on disk: unlinking a locked file can let another process lock a new inode at the same path.
     """
-    path = _path(name, "lock", ".lock")
+    return lock_file(_path(name, "lock", ".lock"))
+
+
+@contextlib.contextmanager
+def lock_file(path):
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
     locked = False
