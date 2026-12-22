@@ -75,8 +75,10 @@ def notes(rows, stream=sys.stderr):
     _emit("\n".join(_dim(f"{label:<8}", stream) + text for label, text in rows), stream)
 
 
-def aligned(rows, stream=sys.stdout, width=None):
+def aligned(rows, stream=None, width=None):
     """rows: (label, value). One line per fact, labels aligned. Short layer names are bold."""
+    if stream is None:
+        stream = sys.stdout  # pf work --log-json redirects human output after this module loads.
     rows = [(str(label), value) for label, value in rows if value is not None]
     if not rows:
         return

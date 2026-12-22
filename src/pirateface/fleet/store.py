@@ -6,19 +6,67 @@ touched. Files inside the directory that no entry names are counted against the 
 when the operator chooses to at startup. Every path is re-checked against the Smart Seeding directory at
 delete time."""
 
+import contextlib
 import json
+import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from pirateface._internal.atomic import write_bytes
+from pirateface.fleet.node import NODE_FILE
 
 MANIFEST = "state.json"
+LOCK_FILE = ".lock"
+STAGE = (
+    ".building"  # pf work --seed keeps each worker's unfinished files in files/ here, with the .torrent once submitted
+)
+LOCK_SLOTS = 64  # Windows has no shared lock: a sharing process takes one of these bytes, an exclusive one takes all
 
 
 class StoreError(Exception):
     """The Smart Seeding directory's manifest could not be read: the command refuses to run rather than guess
     what it owns."""
+
+
+class DirectoryBusy(Exception):
+    """Another process is using the Smart Seeding directory in a way this one cannot share."""
+
+
+def _try_lock(fd, exclusive):
+    if os.name == "nt":
+        import msvcrt
+
+        for first, count in [(0, LOCK_SLOTS)] if exclusive else [(slot, 1) for slot in range(LOCK_SLOTS)]:
+            os.lseek(fd, first, os.SEEK_SET)
+            with contextlib.suppress(OSError):
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, count)
+                return
+        raise BlockingIOError
+    import fcntl
+
+    fcntl.flock(fd, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+
+
+@contextlib.contextmanager
+def lock(fleet_dir, *, exclusive=False):
+    """Hold the Smart Seeding directory until the context exits. pf work --seed takes it exclusively, because each
+    process keeps the manifest in memory and would overwrite the other's. pf smart-seed shares it, so it only
+    refuses to start next to pf work --seed, and it still runs where the directory cannot be locked."""
+    fd = None
+    try:
+        try:
+            fd = os.open(Path(fleet_dir) / LOCK_FILE, os.O_RDWR | os.O_CREAT, 0o600)
+            _try_lock(fd, exclusive)
+        except BlockingIOError as e:
+            raise DirectoryBusy(f"{fleet_dir} is in use by another pf process; stop it or choose another --dir") from e
+        except OSError:
+            if exclusive:
+                raise
+        yield
+    finally:
+        if fd is not None:
+            os.close(fd)  # closing releases the lock
 
 
 @dataclass(frozen=True)
@@ -99,6 +147,17 @@ def torrent_dir(fleet_dir, infohash):
     return Path(fleet_dir) / infohash
 
 
+def torrent_file(fleet_dir, infohash):
+    """The .torrent pf work --seed saves beside the files of a model built here. Its presence marks the model as
+    built here, and such a model is never evicted: this may be its only copy."""
+    return torrent_dir(fleet_dir, infohash) / f"{infohash}.torrent"
+
+
+def built_here(fleet_dir, entries):
+    """The infohashes among entries that pf work --seed built."""
+    return {ih for ih in {entry.infohash for entry in entries} if torrent_file(fleet_dir, ih).is_file()}
+
+
 def on_disk(fleet_dir, entry):
     """True when the entry's file is still inside the Smart Seeding directory: the one check every delete and
     every byte count goes through."""
@@ -124,7 +183,8 @@ _MANIFEST_TEMP = re.compile(r"\.[0-9a-f]{32}\.part")  # write_bytes' temp file f
 
 def _files_not_held(fleet_dir, entries):
     """Every regular file under the Smart Seeding directory that no entry's file_path names, except the
-    manifest and its temp file. Symlinks are skipped: their bytes live elsewhere."""
+    manifest, the node identity file, the lock file and the manifest's temp file. Symlinks are skipped: their
+    bytes live elsewhere."""
     root = Path(fleet_dir)
     if not root.is_dir():
         return []
@@ -133,7 +193,9 @@ def _files_not_held(fleet_dir, entries):
     for path in root.rglob("*"):
         if path.is_symlink() or not path.is_file():
             continue
-        if path.parent == root and (path.name == MANIFEST or _MANIFEST_TEMP.fullmatch(path.name)):
+        if path.parent == root and (
+            path.name in (MANIFEST, NODE_FILE, LOCK_FILE) or _MANIFEST_TEMP.fullmatch(path.name)
+        ):
             continue
         if path.resolve() not in named:
             found.append(path)
@@ -144,13 +206,18 @@ def unrecorded(fleet_dir, entries):
     """Files in the Smart Seeding directory that no manifest entry names: leftovers of the old shared
     layout the migration could not claim, and files a fetch wrote before the process stopped. They are
     never evicted, so only the operator can remove them. libtorrent's part file of a held torrent (the
-    edge bytes of pieces shared with unselected files) is not listed: the held files' check needs it."""
+    edge bytes of pieces shared with unselected files) is not listed: the held files' check needs it. Nor is the
+    .torrent of a held model built here."""
     held = {entry.infohash for entry in entries}
     root = Path(fleet_dir)
     return [
         path
         for path in _files_not_held(fleet_dir, entries)
-        if not (path.parent.parent == root and path.parent.name in held and _LIBTORRENT_PART_FILE.fullmatch(path.name))
+        if not (
+            path.parent.parent == root
+            and path.parent.name in held
+            and (_LIBTORRENT_PART_FILE.fullmatch(path.name) or path.name == f"{path.parent.name}.torrent")
+        )
     ]
 
 

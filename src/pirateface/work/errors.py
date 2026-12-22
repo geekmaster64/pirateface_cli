@@ -1,11 +1,17 @@
 class WorkError(Exception):
     """A job failed: the lease, the source bytes, or the build did not check out."""
 
+    def __init__(self, message, *, status=None):
+        super().__init__(message)
+        self.status = status
+
 
 class WorkUnreachable(WorkError):
     """A request that produced no answer this lane can act on: the site could not be reached, or it answered
     something the client cannot use, such as a 409 naming no lease. Not a job failure: the worker pauses and
     retries, escalating to a cap."""
+
+    allow_lapse = False  # An unconfirmed release needs a full lease interval without renewal.
 
 
 class LeaseLost(WorkError):

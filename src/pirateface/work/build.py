@@ -48,7 +48,29 @@ def _saved_progress(saved, job, name, plen, have_proofs):
 
 
 def _keep_blocks(blocks, done, partial, name, plen):
-    """Keep kept files and partial block hashes for the proof pass."""
+    """Keep kept files and partial block hashes for the proof pass, refusing corrupt saved hashes."""
+    decoded = []
+    for f in done:
+        try:
+            path, raw, size = f["path"], f.get("hashes"), f["size"]
+        except (AttributeError, KeyError, TypeError) as e:
+            raise ValueError(f"saved done entry is malformed: {e}") from e
+        if not (isinstance(raw, list) and len(raw) == 3 and all(isinstance(h, str) for h in raw)):
+            raise ValueError(f"saved hashes are malformed for {path}")
+        try:
+            root, layer, v1 = (bytes.fromhex(h) for h in raw)
+        except ValueError as e:
+            raise ValueError(f"saved hashes are not hex for {path}") from e
+        if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+            raise ValueError(f"saved size is invalid for {path}")
+        pieces = (size + plen - 1) // plen
+        if len(root) != (32 if size else 0):
+            raise ValueError(f"saved pieces root has the wrong length for {path}")
+        if len(layer) != (0 if size <= plen else 32 * pieces):
+            raise ValueError(f"saved piece layer has the wrong length for {path}")
+        if len(v1) != 20 * pieces:
+            raise ValueError(f"saved v1 piece hashes have the wrong length for {path}")
+        decoded.append((path, root, layer))
     if blocks is not None:
         if (
             not done
@@ -63,6 +85,8 @@ def _keep_blocks(blocks, done, partial, name, plen):
         blocks.keep(kept)
         if partial:
             blocks.verify_partial(partial["path"], bytes.fromhex(partial["roots"]), plen)
+        for path, root, layer in decoded:
+            blocks.verify_file(path, root, layer, plen)
 
 
 def _lease(key, job, total, name, lease):
@@ -74,7 +98,7 @@ def _lease(key, job, total, name, lease):
         # returns 0, instead of riding out the grace window before streaming.
         time.sleep(2)
         if lease.renew() == 0:
-            raise WorkUnreachable(f"could not reach the site to renew the lease for {job['repoId']}")
+            raise WorkUnreachable(f"could not reach the site to renew the lease for {job['repoId']}", status=0)
     lease.start()
     return lease
 
@@ -86,7 +110,9 @@ def _verify(files, sums, revision):
         if size != f["size"]:
             raise WorkError(f"{f['path']} is {size} bytes from Hugging Face, not {f['size']}.")
         if f.get("sha256") and digest != f["sha256"]:
-            raise WorkError(f"{f['path']} does not match its LFS SHA-256 at {revision[:12]}.")
+            raise WorkError(
+                f"{f['path']} does not match its LFS SHA-256 at {revision[:12]}: expected {f['sha256']}, got {digest}."
+            )
     return [{"path": f["path"], "sha256": sums[f["path"]][0]} for f in files]
 
 
@@ -101,9 +127,12 @@ def build(
     *,
     saved=None,
     lease=None,
+    report=None,
     threads=1,
+    keep=None,
 ):
-    """Stream a job with piece checkpoints or file-boundary checkpoints."""
+    """Stream a job with piece checkpoints or file-boundary checkpoints. keep: a keep.Keeper that also writes the
+    files to disk (pf work --seed)."""
     job = {**job, "files": _portable(job["repoId"], kept_files(job["files"]))}
     if not job["files"]:
         raise WorkError(f"{job['repoId']}: every leased file is excluded from the torrent; nothing to build")
@@ -124,19 +153,26 @@ def build(
         checkpoint.save_files(job, plen, have_proofs, done, name)
     _keep_blocks(blocks, done, partial, name, plen)
     lease = _lease(key, job, total, name, lease)
+    if keep is not None:
+        keep.prepare(packing_name(repo, revision), files, done, partial)
     progress = ui.work_progress(total)
     rate_limiter = source.RateLimiter(max_download_rate) if max_download_rate is not None else None
     sums = {f["path"]: (f["sha256"], f["size"]) for f in done}
     # All streams contribute to the same lease heartbeat and progress bar.
     progress_lock = threading.Lock()
 
+    def note(n):
+        lease.note(n)
+        if report is not None:
+            report(lease.done, total)
+
     def on_read(n):
         with progress_lock:
-            lease.note(n)
+            note(n)
             progress.update(n)
 
     def on_reuse(n):
-        lease.note(n)
+        note(n)
         ui.work_reuse(progress, n)
 
     def on_end(path, digest, size):
@@ -187,12 +223,18 @@ def build(
             repo, revision, path, on_read, on_end, rate_limiter, offset, sha, sizes[path], connections=connections
         )
 
+    def kept(path):
+        stream = opener(path)
+        if keep is not None:
+            stream.sink = keep.writer(path, stream.size, sizes[path])
+        return stream
+
     try:
         if done or partial:
             print(f"    resuming: {len(done)} of {len(files)} files already hashed")
             on_reuse(sum(f["size"] for f in done) + (partial["offset"] if partial else 0))
         finished = {f["path"]: (f["size"], *map(bytes.fromhex, f["hashes"])) for f in done}
-        sources = [(f["path"].split("/"), lambda f=f: opener(f["path"])) for f in files]
+        sources = [(f["path"].split("/"), lambda f=f: kept(f["path"])) for f in files]
         data, v1, _v2 = hybrid.build_from(
             packing_name(repo, revision),
             sources,
@@ -206,8 +248,7 @@ def build(
             threads=threads,
         )
     finally:
-        # The lease is stopped by the caller (the job loop) once proofs.answer() has run, so the
-        # heartbeat stays alive through the proof upload.
+        # The caller keeps the heartbeat alive through proof upload and submission.
         progress.close()
     lease.renew()  # the last renewal before the result is submitted
     manifest = _verify(files, sums, revision)

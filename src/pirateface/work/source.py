@@ -52,7 +52,8 @@ def ensure_public_repo(repo, revision):
         _, data = _http_request_json(url, TIMEOUT, headers=headers, policy=SAME_HOST_AUTH)
     except urllib.error.HTTPError as e:
         raise WorkUnreachable(
-            f"could not verify {repo} is public (HTTP {e.code}); refusing to stream unverified"
+            f"could not verify {repo} is public (HTTP {e.code}); refusing to stream unverified",
+            status=e.code,
         ) from e
     except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException, ValueError) as e:
         raise WorkUnreachable(f"could not verify {repo} is public ({e}); refusing to stream unverified") from e
@@ -155,7 +156,8 @@ def _open(url, headers, path, start, end, timeout, pause):
     for attempt in range(ATTEMPTS):
         try:
             return _open_once(url, headers, path, start, end, timeout)
-        except (urllib.error.URLError, TimeoutError) as e:  # HTTPError is a URLError
+        except (OSError, http.client.HTTPException) as e:
+            # urllib can raise RemoteDisconnected directly while waiting for the response headers.
             last = e
             delay = _retry_delay(e, attempt, path)
             if attempt < ATTEMPTS - 1:  # the last attempt has nothing left to wait for
@@ -228,6 +230,7 @@ class Stream:
     ):
         self.url, self.headers, self.path, self.on_read, self.on_end = url, headers, path, on_read, on_end
         self.rate_limiter = rate_limiter
+        self.sink = None  # set by pf work --seed: also gets every byte read() returns, in order
         self.sha, self.size, self.ended = sha or hashlib.sha256(), offset, False
         self.expected = expected_size
         self._stop = threading.Event()
@@ -245,6 +248,8 @@ class Stream:
     def __exit__(self, *exc):
         self._stop.set()
         self._pool.shutdown(wait=False, cancel_futures=True)
+        if self.sink is not None:
+            self.sink.close()
 
     def _pause(self, seconds):
         if self._stop.wait(seconds):
@@ -341,6 +346,8 @@ class Stream:
         if buf:
             self.size += len(buf)
             self.sha.update(buf)
+            if self.sink is not None:
+                self.sink.write(buf)
             self.on_read(len(buf))
         elif not self.ended:
             self._finish()

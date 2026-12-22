@@ -89,13 +89,11 @@ def seeding_tracker_or_fail():
 
 
 def torrent_oversize(size):
-    """Whether a .torrent of this many bytes is over the upload limit. The guard itself, shared by the
-    fatal callers (work, submit) and the per-file skip in pf restore."""
+    """Shared upload limit for pf work, pf submit and pf restore."""
     return size > MAX_UPLOAD_BYTES
 
 
 def torrent_size_or_fail(data):
-    """The one place that turns an oversized torrent into a fatal SeedError. pf work and pf submit both
-    guard the torrent they are about to upload; this keeps the two in step."""
+    """Reject an oversized torrent in pf submit."""
     if torrent_oversize(len(data)):
         raise SeedError(TORRENT_OVERSIZE_MESSAGE)

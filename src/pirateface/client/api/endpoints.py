@@ -204,16 +204,23 @@ def listed(repo_id):
 
 
 def current_files(repo_id):
-    """(revision, {path: (size, sha256 or None)}) the listing names now (GET /api/models/<repo>), or None if
-    the site doesn't say. The .torrent may be older: /api/torrents describes the torrent, not this."""
+    """(revision, {path: (size, sha256 or None)}, hf_head_revision) the listing names now
+    (GET /api/models/<repo>), or None if the site doesn't say. revision is the commit the torrent was packed
+    from; hf_head_revision is Hugging Face's newer commit, when the site names one. The .torrent may be older:
+    /api/torrents describes the torrent, not this."""
     answer = _get_json(f"/api/models/{repo_id}", 10)
     try:
-        snapshot = answer["modelRow"]["snapshot"]
+        row = answer["modelRow"]
+        snapshot = row["snapshot"]
         files = {f["path"]: (f["size"], f.get("sha256")) for f in snapshot["files"]}
-        revision = answer["modelRow"]["revision"]
+        revision = row["revision"]
+        head = row.get("hfHeadRevision")
     except (KeyError, TypeError, AttributeError):
         return None
-    return (revision, files) if isinstance(revision, str) and files else None
+    if not (isinstance(revision, str) and files):
+        return None
+    head = head if isinstance(head, str) and head.strip() else None
+    return (revision, files, head)
 
 
 def file_root(root):

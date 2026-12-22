@@ -27,7 +27,7 @@ class ParallelWork(unittest.TestCase):
         self.data = {"a": b"a" * 600001, "b": b"b" * 32768, "c": b"c" * 17}
         self.job = {
             "repoId": "org/model",
-            "revision": "abc123",
+            "revision": "abc1230123456789abcdef0123456789abcdef01",
             "leaseId": "job",
             "files": [
                 {"path": path, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
@@ -135,8 +135,14 @@ class ParallelWork(unittest.TestCase):
 
     def test_bad_source_digest_is_rejected(self):
         self.data["c"] = b"x" * 17
-        with self.assertRaisesRegex(WorkError, "does not match"):
+        expected_sha = next(f["sha256"] for f in self.job["files"] if f["path"] == "c")
+        actual_sha = hashlib.sha256(self.data["c"]).hexdigest()
+        with self.assertRaises(WorkError) as error:
             self.build("bad", 2)
+        self.assertEqual(
+            str(error.exception),
+            f"c does not match its LFS SHA-256 at {self.job['revision'][:12]}: expected {expected_sha}, got {actual_sha}.",
+        )
 
     def test_each_stream_uses_the_configured_hub_token(self):
         self.build("auth", 3)

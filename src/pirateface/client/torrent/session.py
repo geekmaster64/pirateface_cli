@@ -13,7 +13,7 @@ import libtorrent as lt
 from pirateface import config
 from pirateface._internal.http import user_agent as _user_agent
 from pirateface.client import alerts
-from pirateface.client.torrent.state import _handles, _lock
+from pirateface.client.torrent.state import CACHE_DIR, _handles, _lock
 
 _session = None
 
@@ -33,6 +33,8 @@ def _get_session():
             # The torrent goes "finished" between files and drops the web seed; reconnect in 2s, not 30s.
             # Keep close_redundant_connections on: idle web seeds otherwise never request the next file.
             "urlseed_wait_retry": 2,
+            # libtorrent keeps 5 active seeds by default and pauses the others, even in the middle of an upload.
+            "active_seeds": -1,
             # The tracker hands out a 60s interval to peers that are moving data; libtorrent's default floor is 300s.
             "min_announce_interval": 60,
             # libtorrent announces only the first tier that answers, and only one tracker in that tier.
@@ -83,14 +85,13 @@ def _cleanup():
             handles = [h for h in _handles.values() if isinstance(h, lt.torrent_handle)]
         finally:
             _lock.release()
+    downloads = CACHE_DIR / "downloads"
     for h in handles:
         with contextlib.suppress(Exception):
-            path = Path(h.status().save_path) / h.torrent_file().name()
+            save_path = Path(h.status().save_path)
             _session.remove_torrent(h)
-            if path.is_dir():
-                shutil.rmtree(path, ignore_errors=True)
-            else:
-                path.unlink(missing_ok=True)
+            if save_path.parent == downloads:
+                shutil.rmtree(save_path, ignore_errors=True)
     close()
 
 

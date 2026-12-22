@@ -10,6 +10,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
+from pirateface._internal.http import NoRedirects
 from pirateface._internal.http import request as _http_request
 from pirateface.seed import package
 from pirateface.seed.clients.common import (
@@ -53,7 +54,12 @@ class QBittorrent:
 
     def __init__(self):
         self.base = (os.environ.get("QBT_URL") or "http://localhost:8080").rstrip("/")
-        self.op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+        # NoRedirects goes in with the cookie jar, not instead of it: auth/login answers with a Set-Cookie
+        # the rest of the session needs. urllib re-sends the request to whatever host a 3xx names, so a
+        # redirected auth/login would hand the form body (the password) to that host.
+        self.op = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()), NoRedirects()
+        )
         self.op.addheaders = [("Referer", self.base)]
         # No login needed when "Bypass authentication for clients on localhost" is on.
         if os.environ.get("QBT_USER"):
@@ -73,8 +79,17 @@ class QBittorrent:
         req = _http_request(self.base + "/api/v2/" + path, data=body)
         if content_type:
             req.add_header("Content-Type", content_type)
-        with self.op.open(req, timeout=timeout) as r:
-            data = r.read()
+        try:
+            with self.op.open(req, timeout=timeout) as r:
+                data = r.read()
+        except urllib.error.HTTPError as error:
+            if 300 <= error.code < 400:
+                where = error.headers.get("Location") or "another host"
+                raise LoginRefused(
+                    f"qBittorrent redirected to {where}; point QBT_URL at the Web UI itself, not at a URL "
+                    "that redirects to it"
+                ) from error
+            raise
         return data.decode() if text else data
 
     def torrents(self, timeout=30):

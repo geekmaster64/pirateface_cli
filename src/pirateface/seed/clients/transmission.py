@@ -4,9 +4,9 @@ import base64
 import json
 import os
 import urllib.error
-import urllib.request
 
-from pirateface._internal.http import request as _http_request
+from pirateface._internal.http import NO_REDIRECTS
+from pirateface._internal.http import open_request as _http_open_request
 from pirateface.seed.clients.common import KEYED, LoginRefused, tracker_update_loop, warn_plain_http
 
 
@@ -27,8 +27,12 @@ class Transmission:
         body = json.dumps({"method": method, "arguments": args}).encode()
         for _ in range(2):
             try:
-                req = _http_request(self.url, headers=self.headers, data=body)
-                with urllib.request.urlopen(req, timeout=30) as r:
+                # No redirect is followed: the Authorization header is this account's password in base64, and
+                # urllib's default opener carries it to whatever host a 3xx names. A redirect is then a wrong
+                # TR_HOST the user has to fix, not a credential handed to another server.
+                with _http_open_request(
+                    self.url, 30, headers=self.headers, data=body, method="POST", policy=NO_REDIRECTS
+                ) as r:
                     out = json.load(r)
                 if out.get("result") != "success":
                     raise RuntimeError(out.get("result"))
@@ -36,9 +40,18 @@ class Transmission:
             except urllib.error.HTTPError as e:
                 if e.code == 401:
                     raise LoginRefused("Transmission refused the login: check TR_AUTH (user:pass)") from e
+                if 300 <= e.code < 400:
+                    where = e.headers.get("Location") or "another host"
+                    raise LoginRefused(
+                        f"Transmission redirected to {where}; point TR_HOST at the server itself, not at a "
+                        "URL that redirects to it"
+                    ) from e
                 if e.code != 409:
                     raise
-                self.headers["X-Transmission-Session-Id"] = e.headers["X-Transmission-Session-Id"]
+                session_id = e.headers.get("X-Transmission-Session-Id")
+                if not session_id:  # without one, the retry asks the same thing and gets the same 409
+                    raise RuntimeError("Transmission's 409 answer carried no X-Transmission-Session-Id") from e
+                self.headers["X-Transmission-Session-Id"] = session_id
         raise RuntimeError("no Transmission session id")
 
     def has(self, v1):

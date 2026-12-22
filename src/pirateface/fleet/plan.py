@@ -80,15 +80,23 @@ def _parse(body):
     )
 
 
-def _plan_json(budget_bytes, holding):
-    """The POST body: the budget and every unique held root, deduplicated in order."""
-    return json.dumps({"budget_bytes": budget_bytes, "holding": list(dict.fromkeys(holding))}).encode()
+def _plan_json(budget_bytes, holding, node_id=None, name=None):
+    """The POST body: the budget and every unique held root, deduplicated in order, plus this node's
+    identity (node_id, and the optional --name label) when given."""
+    body = {"budget_bytes": budget_bytes, "holding": list(dict.fromkeys(holding))}
+    if node_id:
+        body["node_id"] = node_id
+    if name:
+        body["name"] = name
+    return json.dumps(body).encode()
 
 
-def fetch(budget_bytes, holding):
+def fetch(budget_bytes, holding, node_id=None, name=None):
     """The plan for budget_bytes, asking POST /api/smart-seed/plan with the held file roots in the JSON
-    body. Raises Unavailable with the message the user needs when there is no usable plan: a 404 (the
-    endpoint is not deployed yet), an error status, no answer, or a body this client cannot read."""
+    body, and carrying this node's identity (node_id, and the optional --name label) so the site can
+    account per node once it keys Smart Seeding by (account, node_id) (#426). Raises Unavailable with the
+    message the user needs when there is no usable plan: a 404 (the endpoint is not deployed yet), an
+    error status, no answer, or a body this client cannot read."""
     url = f"{API}/api/smart-seed/plan"
     try:
         with request(
@@ -96,7 +104,7 @@ def fetch(budget_bytes, holding):
             30,
             method="POST",
             headers={"Content-Type": "application/json"},
-            data=_plan_json(budget_bytes, holding),
+            data=_plan_json(budget_bytes, holding, node_id, name),
         ) as answer:
             body = json.loads(answer.read())
     except urllib.error.HTTPError as e:

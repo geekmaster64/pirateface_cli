@@ -2,10 +2,11 @@
 
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 from pirateface.work import site
-from pirateface.work.errors import LeaseLost, WorkError
+from pirateface.work.errors import LeaseLost, WorkError, WorkUnreachable
 
 RENEW_SECONDS = 10  # the rescue board reads this; the site drops a lease after 10 minutes without one
 RENEW_UNREACHABLE_SECONDS = 300  # half the lease lapse: beyond this a lost lease can't be renewed
@@ -48,8 +49,9 @@ class Lease:
     job: the thread records the error and the next note() raises it. A site that can't be reached is
     not a lost lease: renewals keep trying until the outage passes RENEW_UNREACHABLE_SECONDS."""
 
-    def __init__(self, key, lease_id, total, name=None):
+    def __init__(self, key, lease_id, total, name=None, *, post=None):
         self.key, self.id, self.total, self.done, self.name = key, lease_id, total, 0, name
+        self._post = post
         self._snapshot = LeaseRunning()
         self._grace = GraceWindow()
         self._stop = threading.Event()
@@ -69,12 +71,12 @@ class Lease:
         answer that is not 200 ends a direct call at once, so nothing streams or submits on a lease the
         site never confirmed; the timer, which asks non-strictly, also rides anything site.transient counts.
         Returns the HTTP status of the renewal; raises on a lost lease."""
-        status, body = site.renew(self.key, self.id, self.done, self.total, self.name)
+        status, body = site.renew(self.key, self.id, self.done, self.total, self.name, post=self._post)
         if status == 200:
             self._grace = self._grace.reset()
             return status
-        # status 0 first, for both paths: a network error is not a lost lease and never was. `not strict`
-        # then adds the answers only the timer may tolerate, so a direct call keeps its old contract.
+        if strict and status and site.transient(status):
+            raise WorkUnreachable(f"could not confirm lease renewal (HTTP {status})", status=status)
         if status == 0 or (not strict and site.transient(status)):
             self._grace = self._grace.unanswered(time.monotonic())
             if self._grace.expired(time.monotonic()):
@@ -99,3 +101,20 @@ class Lease:
         self._stop.set()
         if self._thread.ident is not None:
             self._thread.join(timeout=2)
+
+
+@contextmanager
+def submission_wait(key, pending, name, post):
+    """Only a finished submission needs a heartbeat through backoff. The next foreground
+    renewal decides whether the lease is still valid, including after a late acceptance."""
+    if not pending or not pending.get("submission"):
+        yield
+        return
+    total = sum(f.get("size") or 0 for f in pending["job"]["files"])
+    lease = Lease(key, pending["leaseId"], total, name, post=post)
+    lease.note(total)
+    lease.start()
+    try:
+        yield
+    finally:
+        lease.stop()

@@ -17,7 +17,7 @@ import tempfile
 
 from pirateface.client import api
 from pirateface.config import flag
-from pirateface.seed.hybrid import ZERO, _merkle_levels, blocks_per_piece
+from pirateface.seed.hybrid import ZERO, _merkle, _merkle_levels, blocks_per_piece
 
 PART_BYTES = 1 << 20  # sibling hashes per upload: the most the site takes in one part
 
@@ -72,6 +72,26 @@ class BlockHashes:
             actual = self._levels(first + piece * per_piece, per_piece, per_piece)[-1][0]
             if actual != roots[piece * 32 : (piece + 1) * 32]:
                 raise ValueError(f"saved block hashes are corrupt for {path}")
+
+    def verify_file(self, path, root, layer, plen):
+        """Check a finished file's saved block hashes against its stored v2 pieces root and piece layer."""
+        first, count = self._files[path]
+        per_piece = blocks_per_piece(plen)
+        self.flush()
+        if count == 0:
+            valid = root == b"" and layer == b""
+        elif count <= per_piece:
+            width = 1 << (count - 1).bit_length()
+            valid = layer == b"" and root == self._levels(first, count, width)[-1][0]
+        else:
+            piece_roots = [
+                self._levels(first + piece, min(per_piece, count - piece), per_piece)[-1][0]
+                for piece in range(0, count, per_piece)
+            ]
+            piece_pad = _merkle([ZERO] * per_piece, ZERO)
+            valid = layer == b"".join(piece_roots) and root == _merkle(piece_roots, piece_pad)
+        if not valid:
+            raise ValueError(f"saved block hashes are corrupt for {path}")
 
     def _levels(self, first, count, width):
         """The hash tree over count block hashes from first, padded with zero hashes to width: leaves first."""

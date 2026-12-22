@@ -98,15 +98,17 @@ def _file_rates(entries, pending, rates, progress):
     return file_rates
 
 
-def payload(budget_bytes, entries, rates=None, download_bps=0, progress=None, pending=None):
+def payload(budget_bytes, entries, rates=None, download_bps=0, progress=None, pending=None, node_id=None, name=None):
     """One beat's JSON body: what the node pledged, how many files it holds, which file roots and which
     torrents are active, plus the live transfer rates and per-file download progress when a rates snapshot
     was passed (defaults to 0 / [] when nothing is live yet, e.g. the startup beat). rates maps
     (infohash, path) to (upload_bps, download_bps); progress maps (infohash, path) to a float in [0.0, 1.0].
     pending is the selected-but-still-downloading files the current plan names, each with .path, .file_root
     and .infohash; held files win the dedup over them, and held files with no live progress report 1.0.
+    node_id is this node's stable identity (fleet.node.node_id) and name the optional --name label; the
+    site currently keys one row per account and ignores both, until it keys by (account, node_id) (#426).
     """
-    return {
+    body = {
         "pledged_bytes": int(budget_bytes),
         "active_file_count": len(entries),
         "active_infohashes": _active_infohashes(entries),
@@ -114,34 +116,48 @@ def payload(budget_bytes, entries, rates=None, download_bps=0, progress=None, pe
         "download_bps": int(download_bps or 0),
         "file_rates": _file_rates(entries, pending, rates, progress),
     }
+    if node_id:
+        body["node_id"] = node_id
+    if name:
+        body["name"] = name
+    return body
 
 
-def send(budget_bytes, entries, live=None):
-    """One beat to POST /api/smart-seed/heartbeat, carrying the account key when one is saved. `live` is a
-    callable entries -> (rates, progress, download_bps, pending); the startup beat passes nothing, so it
-    reports 0 / [].
+def send(budget_bytes, entries, live=None, node_id=None, name=None):
+    """One beat to POST /api/smart-seed/heartbeat, carrying the account key when one is saved, and this
+    node's identity (node_id, and the optional --name label) so the site can tell two nodes on one account
+    apart (#426). `live` is a callable entries -> (rates, progress, download_bps, pending); the startup beat
+    passes nothing, so it reports 0 / [].
     Partials are not reported: they are not usable files yet.
+    A snapshot that raises is not an outage of the beat. The pledge and the held files are still posted,
+    with zero rates, the same body the startup beat sends. The /seed row is the heartbeat; dropping the
+    POST because one handle could not be read removes the node while seeding continues.
     Never raises: an unreachable site, a refused request, or a malformed body is an outage of the beat,
     not of the node."""
     entries = [entry for entry in entries if not entry.partial]
-    with contextlib.suppress(Exception):
+    try:
         rates, progress, download_bps, pending = live(entries) if live is not None else ({}, {}, 0, [])
+    except Exception:
+        rates, progress, download_bps, pending = {}, {}, 0, []
+    with contextlib.suppress(Exception):
         headers = {"Content-Type": "application/json"}
         key = read_key()
         if key:
             headers["Authorization"] = f"Bearer {key}"
-        body = json.dumps(payload(budget_bytes, entries, rates, download_bps, progress, pending)).encode()
+        body = json.dumps(
+            payload(budget_bytes, entries, rates, download_bps, progress, pending, node_id, name)
+        ).encode()
         with request(f"{API}/api/smart-seed/heartbeat", TIMEOUT, method="POST", headers=headers, data=body) as answer:
             answer.read()
 
 
-def start(budget_bytes, held, live=None):
+def start(budget_bytes, held, live=None, node_id=None, name=None):
     """The background beat: one every HEARTBEAT_SECONDS for as long as the process runs. A daemon thread --
     startup never waits on it, and seeding never does either."""
-    threading.Thread(target=_tick, args=(budget_bytes, held, live), daemon=True).start()
+    threading.Thread(target=_tick, args=(budget_bytes, held, live, node_id, name), daemon=True).start()
 
 
-def _tick(budget_bytes, held, live=None):
+def _tick(budget_bytes, held, live=None, node_id=None, name=None):
     while True:
         time.sleep(HEARTBEAT_SECONDS)
-        send(budget_bytes, held.entries, live)
+        send(budget_bytes, held.entries, live, node_id, name)

@@ -77,5 +77,6 @@ class SmartSeedStats(unittest.TestCase):
             with reporting(tmp, fleet, {"a": handle(20, 10)}):
                 row = json.loads(path.read_text())
                 self.assertEqual((row["pid"], row["schema"], row["ratio"]), (os.getpid(), 1, 2))
-                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                if os.name == "posix":
+                    self.assertEqual(path.stat().st_mode & 0o777, 0o600)
             self.assertFalse(path.exists())

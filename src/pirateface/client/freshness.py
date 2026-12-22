@@ -23,10 +23,10 @@ _checks = []
 def differences(torrent_files, entry, infohash, revision, listed):
     """One line per file where the torrent differs from the listing's current files.
 
-    torrent_files: {path: size}. entry: the site's /api/torrents answer. revision, listed: what api.current_files()
-    returned. A size that differs is certain. A file replaced at the same size shows only in the sha256s: the
-    torrent carries none for a whole file, so they come from the entry's manifest, when the entry is for this
-    infohash, and only for files the listing has a sha256 for.
+    torrent_files: {path: size}. entry: the site's /api/torrents answer. revision, listed: the commit and files
+    api.current_files() returned. A size that differs is certain. A file replaced at the same size shows only in
+    the sha256s: the torrent carries none for a whole file, so they come from the entry's manifest, when the entry
+    is for this infohash, and only for files the listing has a sha256 for.
 
     A file the torrent leaves out counts only when the entry names another revision and lists no other quants: a
     torrent per quant leaves the other quants' files out on purpose.
@@ -55,21 +55,31 @@ def _shown(text):
 
 
 def warn_if_stale(repo_id, torrent_files, infohash, entry):
-    """Print the differences, once per torrent, as one block. Silent when the site gives nothing to compare with:
-    a check that only warns never stops a download."""
+    """Print the differences and any newer Hugging Face commit, once per torrent, as one block. Silent when the
+    site gives nothing to compare with: a check that only warns never stops a download."""
     if not ui.once(("stale torrent", repo_id, infohash)):
         return
     try:
         current = api.current_files(repo_id)
         if not current:
             return
-        revision, listed = current
+        revision, listed, head = current
+        head = head if isinstance(head, str) and head.strip() else None
         lines = differences(torrent_files, entry, infohash, revision, listed)
-        if not lines:
-            return
         built = str(entry.get("revision") or "")
-        built = f" (Pirate Face records the torrent at {_shown(built[:12])})" if built and built != revision else ""
-        rows = [("stale", f"{repo_id}  the torrent differs from listed revision {_shown(revision[:12])}{built}")]
+        torrent_revision = built or revision
+        newer = head if head and torrent_revision and head != torrent_revision else None
+        if not lines and not newer:
+            return
+        if newer:
+            header = (
+                f"{repo_id}  the torrent holds revision {_shown(torrent_revision[:12])}, "
+                f"and Hugging Face has a newer one, {_shown(newer[:12])}"
+            )
+        else:
+            built = f" (Pirate Face records the torrent at {_shown(built[:12])})" if built and built != revision else ""
+            header = f"{repo_id}  the torrent differs from listed revision {_shown(revision[:12])}{built}"
+        rows = [("stale", header)]
         rows += [("", line) for line in lines[:SHOWN]]
         if len(lines) > SHOWN:
             rows.append(("", f"and {len(lines) - SHOWN} more"))

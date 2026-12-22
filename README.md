@@ -2,6 +2,26 @@
 
 Downloads HF models over BitTorrent from [Pirate Face](https://pirateface.co) seeders.
 
+## Community Contributors
+
+<p align="center">
+  <a href="https://github.com/ZeroPointSynergy"><img src="https://github.com/ZeroPointSynergy.png" width="48" height="48" alt="ZeroPointSynergy"></a>
+  <a href="https://github.com/dmitryrn"><img src="https://github.com/dmitryrn.png" width="48" height="48" alt="dmitryrn"></a>
+  <a href="https://github.com/AndriiZvorygin"><img src="https://github.com/AndriiZvorygin.png" width="48" height="48" alt="AndriiZvorygin"></a>
+  <a href="https://github.com/chloecaffeinexo"><img src="https://github.com/chloecaffeinexo.png" width="48" height="48" alt="chloecaffeinexo"></a>
+  <a href="https://github.com/Ashwin-Iyer1"><img src="https://github.com/Ashwin-Iyer1.png" width="48" height="48" alt="Ashwin-Iyer1"></a>
+  <a href="https://github.com/gl00mt1t4n"><img src="https://github.com/gl00mt1t4n.png" width="48" height="48" alt="gl00mt1t4n"></a>
+  <a href="https://github.com/KarlaS99"><img src="https://github.com/KarlaS99.png" width="48" height="48" alt="KarlaS99"></a>
+  <a href="https://github.com/nealrauhauser"><img src="https://github.com/nealrauhauser.png" width="48" height="48" alt="nealrauhauser"></a>
+  <a href="https://github.com/nfriedly"><img src="https://github.com/nfriedly.png" width="48" height="48" alt="nfriedly"></a>
+  <a href="https://github.com/omi-key"><img src="https://github.com/omi-key.png" width="48" height="48" alt="omi-key"></a>
+  <a href="https://github.com/petalas"><img src="https://github.com/petalas.png" width="48" height="48" alt="petalas"></a>
+  <a href="https://github.com/RIPPERONInCHEEZ"><img src="https://github.com/RIPPERONInCHEEZ.png" width="48" height="48" alt="RIPPERONInCHEEZ"></a>
+  <a href="https://github.com/vincentkoc"><img src="https://github.com/vincentkoc.png" width="48" height="48" alt="vincentkoc"></a>
+  <a href="https://github.com/visorcraft"><img src="https://github.com/visorcraft.png" width="48" height="48" alt="visorcraft"></a>
+  <a href="https://github.com/yuvadm"><img src="https://github.com/yuvadm.png" width="48" height="48" alt="yuvadm"></a>
+</p>
+
 ## Install
 
 ```sh
@@ -38,8 +58,10 @@ pf seed --per-file          # one swarm per shared file (1 MiB+), on by default 
 pf seed --budget 200G       # download and seed the most-needed model files, in a dedicated folder
                             # (pf smart-seed --budget 200G is the same command)
                             # a saved account key is announced on its own tracker; seeding points count that
+pf seed --budget 200G --build  # also build queued models, submit them under your account, and seed them
 pf submit --repo org/model FOLDER  # package and submit a folder (--dry-run to preview; still writes the output folder)
 pf work                    # build torrents for queued model requests, streamed from Hugging Face
+pf work --seed --budget 500G  # also keep what it builds and seed it, within a disk budget
 pf work --hashing-threads 3  # stream and hash up to three files of the same model at once
 pf restore PATH            # upload .torrent files to fix a listing whose magnet stalls (prompts first; -y skips the prompt)
 pf index [--sync]          # the cached magnet index: what it holds, and mirror the newest build
@@ -60,9 +82,56 @@ Use `pf work --hashing-threads N` (1–256, default 1) to download and hash up t
 
 An interrupted run resumes its private checkpoint while the lease is active. A new lease for the same revision and files can reuse it. The worker discards an invalid checkpoint and rebuilds from scratch. `pf work --clear-progress` discards the saved hashes while keeping the lease. `--name` keeps concurrent workers' checkpoints apart.
 
+The worker keeps sending renewal requests during submission and retry delays. If the lease expires before Pirate Face confirms the result, the worker checks the public catalogue for an approved torrent matching the infohash, repository and revision. A match confirms availability. Only Pirate Face can confirm who got credit. If the lookup is inconclusive, the worker keeps the hashes for a matching lease. Starting a different job replaces that checkpoint.
+
 When `pf smart-seed` restarts, libtorrent first checks the completed torrents it re-adds. During this check, disk activity can be high even if nothing is uploading. On a large seed directory, allow the check to finish before treating the lack of uploads as a stall.
 
 Run `pf <command> --help` for every flag.
+
+### Monitor a worker
+
+```bash
+pf work --name box-1 --log-json   # write JSON events to stdout and human messages to stderr
+pf work --status                  # run in another terminal to see local workers
+pf work --status --name box-1 --json
+```
+
+`--status` reads the local checkpoint directory without an account key or network access. Use `--name` to select one worker. A stopped worker keeps its last snapshot.
+
+`--status --json` prints `{"schema": 1, "lanes": [...]}`. Each item describes one worker. The `active` field tells you whether that run still holds its lock. `--log-json` writes one event per line to stdout, with `"schema": 1` on every event. Human output goes to stderr. Both formats omit account keys, lease IDs and server messages.
+
+Status rows and events share these fields:
+
+| Field | Meaning |
+|---|---|
+| `name`, `repo` | Worker name or `null` for the unnamed worker, and the current repository or `null`. |
+| `phase` | `starting`, `polling` for a job, `resuming` a lease, `verifying` visibility, `hashing`, `submitting`, `idle`, `retrying`, `listed`, `pending` review, `refused`, `unconfirmed` or `failed`. |
+| `updated_at` | Unix time in seconds. Workers report each phase change and update progress about every ten seconds while hashing. |
+| `bytes_done`, `bytes_total` | Bytes processed, including reused hashes, and job size in bytes. Both start at zero. |
+| `retries`, `retry_seconds` | Retry count since the last idle, listed or pending result, and the scheduled wait or `null`. Ordinary failure delays vary by up to 25%. |
+| `error`, `http_status` | `lease_held`, `oversize`, `unreachable`, `work_failed` or `null`. The HTTP status is `null` when unavailable or `0` for a reported connection failure. |
+| `last_result`, `last_repo` | Most recent `listed`, `pending`, `refused` or `unconfirmed` result and its repository. Both start as `null`. |
+
+`refused` means the site rejected the submission. `http_status` gives the response code, for example `422`. `unconfirmed` means the worker could not determine the outcome, as can happen after a lease expires.
+
+With `--once`, errors that normally trigger `retrying` end the run as `failed`. The `error` and `http_status` stay the same and `retry_seconds` is `null`.
+
+## Seeding what you build
+
+`pf work --seed --budget 500G` keeps the files of each model it builds and seeds them while the next one is built. They go into the Smart Seeding directory (`--dir PATH` to choose it). To seed them again, restart the command, or stop it and run `pf smart-seed` on the same `--dir`.
+
+- `--budget` covers everything in the directory, including unfinished files. A model that does not fit is still built and submitted, but not kept.
+- Models built here are never removed, because yours may be the only copy. To free space, stop the command and delete a model's folder.
+- Do not run pf 0.3.7 or older on the same directory: it ignores the lock that keeps two commands from using it at once.
+
+`pf seed --budget 200G --build` does both jobs in one command: it downloads what the plan names, and between two plan checks it builds queued models, one at a time, and keeps them while there is room. It needs your Pirate Face key and submits under your account.
+
+- Kept models take at most a quarter of `--budget`. Models that fit in what is left come first. When none is queued, or there is no room, it builds and submits bigger ones without keeping them: their files are never written to disk.
+- Nothing that was downloaded is deleted to make room for a build. New downloads leave the rest of the share free, until no model was kept for two hours.
+- A build is never interrupted for a plan check, so new downloads wait until it is finished. Seeding goes on. `--max-size GiB` limits how big a model it takes (default: the server's 500 GiB cap, 0 for any size).
+- `pf seed --budget 0 --build` only builds and submits: it downloads nothing, keeps nothing it builds, and goes on seeding the files already in the directory.
+- Without `--build` nothing is built, and models built earlier stay and are seeded.
+- The startup line names the worker. `pf work --drain --name NAME` stops its builds and leaves the seeding running.
 
 ## Live Smart Seeding statistics
 
@@ -119,7 +188,7 @@ A pointer keeps up to 4 torrents, newest first; publishing keeps what others pub
 | `PF_DISABLE` | Set to `1` to turn the download hook off |
 | `PF_HF_FIRST` | `1` = download from Hugging Face first, swarm only when it fails |
 | `PF_NO_BLOCK_PROOFS` | `1` = `pf work`, `submit` and `seed` submit without block proofs (default: they prove random 16 KiB blocks against the torrent's v2 hashes) |
-| `PF_LISTEN` | libtorrent listen interfaces (default `0.0.0.0:0,[::]:0`; `127.0.0.1:0,[::1]:0` when `PF_NO_INCOMING` is set). Always wins over `PF_NO_INCOMING` |
+| `PF_LISTEN` | libtorrent listen interfaces (default `0.0.0.0:0,[::]:0`; `127.0.0.1:0,[::1]:0` when `PF_NO_INCOMING` is set). Always wins over `PF_NO_INCOMING`. Set a fixed port here (for example `0.0.0.0:6881,[::]:6881`) to accept incoming connections |
 | `PF_NO_INCOMING` | `1` = bind localhost only (`127.0.0.1:0,[::1]:0`); explicit `PF_LISTEN` overrides it |
 | `PF_CACHE` | cache directory (default `~/.cache/pirateface`); index shards live here |
 | `PIRATEFACE_SEEDS` | folder for seeded models and links (default `~/pirateface-seeds`) |
@@ -135,7 +204,7 @@ A pointer keeps up to 4 torrents, newest first; publishing keeps what others pub
 | `PF_STALL_TIMEOUT` | seconds of no progress before a download gives up (default 60) |
 | `PF_ONLY_STALL_TIMEOUT` | the stall budget when the swarm is the only path (default 600) |
 
-Downloads use libtorrent's defaults: listen on `0.0.0.0:0,[::]:0` (change via `PF_LISTEN`; bind loopback only via `PF_NO_INCOMING`), DHT peer discovery (LSD is disabled), and uncapped upload while downloading. UPnP and NAT-PMP port mapping are both disabled, and no port is opened for a downloading client. Announces go to every tracker in every tier, so a seeding tracker added beside the public ones is contacted.
+The libtorrent session listens on `0.0.0.0:0,[::]:0` by default (change via `PF_LISTEN`; bind loopback only via `PF_NO_INCOMING`), uses DHT peer discovery (LSD is disabled), and uploads without a cap. UPnP and NAT-PMP port mapping are both disabled, so no router port is opened automatically. To accept incoming connections, set a fixed port in `PF_LISTEN` (for example `0.0.0.0:6881,[::]:6881`) and forward that port on your router yourself. Announces go to every tracker in every tier, so a seeding tracker added beside the public ones is contacted.
 
 These settings also apply in Hugging Face hook mode, where no CLI flags are parsed: `PF_NO_UPLOAD`, `PF_MAX_UPLOAD_RATE` and `PF_NO_DHT` become the session's defaults, and explicit `pf download` flags still override them. In hook mode the fetched torrent stays open (and seeding) for the life of the Python process with uploads governed by these caps, so a long-running process such as a training run uploads at no limit unless you set one.
 
@@ -154,12 +223,3 @@ uv run --group dev ruff check
 - Fix problems where they start rather than adding special cases around them.
 - If Pirate Face can't be reached, say so and carry on. Never crash, and never write outside the model folder.
 - Add your Pirate Face username to the PR so we can credit you.
-
-## Community Contributors
-
-<p align="center">
-  <a href="https://github.com/ZeroPointSynergy"><img src="https://github.com/ZeroPointSynergy.png" width="48" height="48" alt="ZeroPointSynergy"></a>
-  <a href="https://github.com/dmitryrn"><img src="https://github.com/dmitryrn.png" width="48" height="48" alt="dmitryrn"></a>
-  <a href="https://github.com/AndriiZvorygin"><img src="https://github.com/AndriiZvorygin.png" width="48" height="48" alt="AndriiZvorygin"></a>
-  <a href="https://github.com/chloecaffeinexo"><img src="https://github.com/chloecaffeinexo.png" width="48" height="48" alt="chloecaffeinexo"></a>
-</p>

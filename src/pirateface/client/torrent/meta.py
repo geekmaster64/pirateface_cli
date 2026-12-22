@@ -21,7 +21,8 @@ def _torrent_params(repo_id, magnet, resume, cache_list=True, accept_terms=None)
     fetch when the site gates it on terms acceptance.
     """
     atp = lt.parse_magnet_uri(magnet)
-    atp.save_path = str(CACHE_DIR)
+    infohash = str(atp.info_hashes.v1) if atp.info_hashes.has_v1() else str(atp.info_hashes.v2)
+    atp.save_path = str(CACHE_DIR / "downloads" / infohash)
     atp.flags |= lt.torrent_flags.default_dont_download
     saved = CACHE_DIR / "torrents" / f"{atp.info_hashes.v1}.torrent"
     if not saved.exists() and cache_list:
