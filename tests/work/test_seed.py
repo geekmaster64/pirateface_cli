@@ -17,6 +17,7 @@ from unittest.mock import Mock, patch
 
 import libtorrent as lt
 
+from pirateface import cli
 from pirateface.client import alerts
 from pirateface.fleet import builder, heartbeat, store
 from pirateface.fleet import plan as smart_plan
@@ -97,7 +98,7 @@ class SeedWhatIsBuilt(unittest.TestCase):
         # The first answer is applied twice: at the start, and again when the next one is asked for.
         with (
             patch.object(smart_plan, "fetch", side_effect=[plans[0], *plans, KeyboardInterrupt]) as fetch,
-            patch.object(fleet, "POLL_SECONDS", 0.01),
+            patch.object(fleet, "POLL_SECONDS", 0.0001),
             self.assertRaises(ends),
         ):
             fleet.run(args)
@@ -191,6 +192,36 @@ class SeedWhatIsBuilt(unittest.TestCase):
         wanted = PlanModel("org/new", "f" * 40, "", (PlanFile("x", "", 100 * MIB, 0, 9),))
         self.smart_seed(Plan(MIB, MIB, (wanted,), (infohash,)), build=False)
         self.assertEqual(self.held(), self.expected())
+
+    def test_budget_zero_builds_without_a_plan_and_leaves_the_directory_alone(self):
+        self.smart_seed(Plan(MIB, 0, (), ()))
+        before = self.held()
+        self.assertEqual(before, self.expected())
+        self.data = {"a": b"c" * 600001, "b": b"d" * 600001}
+        args = SimpleNamespace(budget=0, dir=str(self.fleet), build=True, max_size=None, max_down=None, max_up=None)
+        args.stats_dir, args.unrecorded, args.name = None, None, None
+        turn = builder.Builder.wait
+
+        def once(running, seconds):
+            turn(running, 0.0001)
+            raise KeyboardInterrupt
+
+        self.repo = "org/next"
+        with (
+            patch.object(smart_plan, "fetch") as fetch,
+            patch.object(builder.Builder, "wait", once),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            fleet.run(args)
+        fetch.assert_not_called()
+        self.assertEqual(len(self.submitted), 2)
+        self.assertEqual(self.held(), before)
+        self.assertEqual(len(list(self.fleet.rglob("*.torrent"))), 1)
+
+    def test_budget_zero_needs_build(self):
+        for command in ("seed", "smart-seed"):
+            with patch("sys.argv", ["pf", command, "--budget", "0"]), self.assertRaisesRegex(SystemExit, "--build"):
+                cli.main()
 
     def test_a_full_directory_loses_nothing_to_builds(self):
         """Files that were downloaded fill the budget. The plan names all of them for eviction, and a new small file."""

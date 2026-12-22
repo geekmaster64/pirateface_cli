@@ -61,14 +61,18 @@ def _swarm_rate(value):
     return bytes_per_second
 
 
-def _fleet_budget(value):
+def _fleet_budget(value, minimum=1):
     """--budget as a byte count: a human binary size (200G, 1.5T) or a bare whole number of bytes."""
     from pirateface.fleet.size import parse_budget
 
     try:
-        return parse_budget(value)
+        return parse_budget(value, minimum)
     except ValueError as e:
         raise argparse.ArgumentTypeError(str(e)) from None
+
+
+def _budget_or_zero(value):
+    return _fleet_budget(value, 0)
 
 
 def _hashing_threads(value):

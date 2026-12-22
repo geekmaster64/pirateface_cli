@@ -49,6 +49,13 @@ class _Keeper(keep.Keeper):
         share = int(self.budget * BUILD_SHARE) - sum(map(store.allocated_bytes, files))
         return staged, min(share, free, disk) + staged
 
+    def prepare(self, torrent_name, files, done, partial):
+        if self.budget:
+            super().prepare(torrent_name, files, done, partial)
+        else:  # nothing is kept, and the startup line said so; a build that was to be kept goes on from its hashes
+            self.keeping, self.torrent_name = False, torrent_name
+            self._discard()
+
     def _check_room(self, size):
         need, space = size + api.MAX_TORRENT_BYTES, max(self.space()[1], 0)
         if need > space:

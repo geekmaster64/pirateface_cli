@@ -108,7 +108,8 @@ def _run_locked(args, fleet_dir):
         _builder(args, fleet_dir, held, handles) as builder,
     ):
         try:
-            _handle_unrecorded(fleet_dir, held, args.unrecorded or "ask", builder and builder.keeper.lane)
+            if args.budget or args.unrecorded:  # a budget of 0 has no space for them to take
+                _handle_unrecorded(fleet_dir, held, args.unrecorded or "ask", builder and builder.keeper.lane)
         except OSError as e:
             sys.exit(f"error: could not clean up the Smart Seeding directory {fleet_dir}: {e}")
         _seed(args, fleet_dir, held, handles, stats, node, name, builder)
@@ -147,6 +148,15 @@ def _seed(args, fleet_dir, held, handles, stats, node, name, builder):
     live = RateSnapshot(handles, plan_box)
     heartbeat.send(args.budget, held.entries, live, node, name)  # the first beat, before the first plan
     heartbeat.start(args.budget, held, live, node, name)
+    if not args.budget:
+        print(
+            "[pirateface] smart-seed: --budget 0: nothing is downloaded, and the models built here are not kept. "
+            f"Files already in {fleet_dir} stay and are seeded: {len(held.entries)}"
+        )
+        if stats:
+            stats.phase("waiting")
+        while True:  # no plan is asked for, so none can fetch or evict anything
+            builder.wait(POLL_SECONDS)
     try:
         current = plan.fetch(args.budget, held.held_roots(), node, name)
     except plan.Unavailable as e:

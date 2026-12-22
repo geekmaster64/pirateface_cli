@@ -128,6 +128,7 @@ With `--once`, errors that normally trigger `retrying` end the run as `failed`. 
 - Kept models take at most a quarter of `--budget`. Models that fit in what is left come first. When none is queued, or there is no room, it builds and submits bigger ones without keeping them: their files are never written to disk.
 - Nothing that was downloaded is deleted to make room for a build. New downloads leave the rest of the share free, until no model was kept for two hours.
 - A build is never interrupted for a plan check, so new downloads wait until it is finished. Seeding goes on. `--max-size GiB` limits how big a model it takes (default: the server's 500 GiB cap, 0 for any size).
+- `pf seed --budget 0 --build` only builds and submits: it downloads nothing, keeps nothing it builds, and goes on seeding the files already in the directory.
 - Without `--build` nothing is built, and models built earlier stay and are seeded.
 - The startup line names the worker. `pf work --drain --name NAME` stops its builds and leaves the seeding running.
 

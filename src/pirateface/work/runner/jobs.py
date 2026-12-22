@@ -2,7 +2,7 @@
 
 import contextlib
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from pirateface import ui
@@ -26,7 +26,7 @@ class JobResult:
 class _JobRun:
     """Fixed lane, settings and callbacks for processing one job."""
 
-    key: Any
+    key: Any = field(repr=False)
     trackers: Any
     name: Any
     max_download_rate: int | None
@@ -158,7 +158,8 @@ def _handle_listed_answer(run, job, infohash, answer):
         ui.aligned([("listed", f"{API}/{job['repoId']}"), ("infohash", infohash)])
     if run.keep is not None:
         other = answer["status"] == "already_listed" and (answer.get("infohash") or infohash) != infohash
-        run.keep.refused(infohash) if other else run.keep.finish()  # a torrent the site does not list has no swarm
+        # a torrent the site does not list has no swarm to seed
+        run.keep.refused(infohash) if other else run.keep.finish()
     return JobResult("pending" if pending else "listed")
 
 

@@ -1,7 +1,7 @@
 import argparse
 import sys
 
-from pirateface.cli.arguments import _fleet_budget, _max_size, _swarm_rate, _work_name
+from pirateface.cli.arguments import _budget_or_zero, _max_size, _swarm_rate, _work_name
 
 _SMART_SEED_DESCRIPTION = (
     "Smart Seeding pledges a disk budget. The node downloads the individual model files the network "
@@ -14,14 +14,15 @@ _SMART_SEED_DESCRIPTION = (
 
 def _add_smart_seed_options(fl, budget_required=True):
     """The --budget/--dir/--max-down/--max-up options: required on pf smart-seed, optional (and activating) on pf seed."""
-    budget_help = "disk space to pledge: a size like 200G or 1.5T (binary units), or a whole number of bytes"
+    budget_help = "disk space to pledge: a size like 200G or 1.5T (binary units), or a whole number of bytes. "
+    budget_help += "0 needs --build: models are built and submitted, and nothing is downloaded or kept"
     if not budget_required:
         budget_help += " (activates Smart Seeding)"
     fl.add_argument(
         "--budget",
         required=budget_required,
         default=None,
-        type=_fleet_budget,
+        type=_budget_or_zero,
         metavar="SIZE",
         help=budget_help,
     )
@@ -90,6 +91,8 @@ def register(sub):
 def run(args):
     if args.max_size is not None and not args.build:
         sys.exit("error: --max-size requires --build")
+    if not args.budget and not args.build:
+        sys.exit("error: --budget 0 needs --build; to download and seed, use a budget above zero bytes")
     from pirateface import fleet
 
     return fleet.run(args)

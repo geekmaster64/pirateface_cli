@@ -63,6 +63,44 @@ def _divide_rates(up_total, down_total, listed, torrent_files, raw_progress):
     return up_by_path, down_by_path, per_file_progress
 
 
+def _read_handle(infohash, handle, held_by_hash, plan_by_hash, plan_paths):
+    """Read one handle's per-file rates, progress and pending plan files."""
+    try:
+        status = handle.status()
+        torrent = handle.torrent_file()
+        torrent_files = torrent.files()
+        raw_progress = handle.file_progress(lt.torrent_handle.piece_granularity)
+        up_total = int(status.upload_rate)
+        down_total = int(status.download_rate)
+        held, plan_files = _list_files(infohash, torrent, held_by_hash, plan_by_hash)
+        if not held and not plan_files:
+            return None
+        listed = [(entry.path, index) for entry, index in held] + [(pf.path, i) for pf, i in plan_files]
+        up_by_path, down_by_path, per_file_progress = _divide_rates(
+            up_total, down_total, listed, torrent_files, raw_progress
+        )
+        handle_rates = {}
+        handle_progress = {}
+        handle_pending = []
+        for entry, _i in held:
+            key = (infohash, entry.path)
+            handle_rates[key] = (up_by_path[entry.path], down_by_path.get(entry.path, 0))
+            # a held file the plan does not name is complete and still reports 1.0
+            handle_progress[key] = (
+                per_file_progress[entry.path] if entry.path in plan_paths.get(infohash, set()) else 1.0
+            )
+        for plan_file, _i in plan_files:
+            key = (infohash, plan_file.path)
+            handle_rates[key] = (up_by_path[plan_file.path], down_by_path.get(plan_file.path, 0))
+            handle_progress[key] = per_file_progress[plan_file.path]
+            handle_pending.append(
+                SimpleNamespace(path=plan_file.path, file_root=plan_file.file_root, infohash=infohash)
+            )
+        return handle_rates, handle_progress, handle_pending, down_total
+    except Exception:  # one unreadable handle is absent; the beat still posts
+        return None
+
+
 class RateSnapshot:
     """Live per-file transfer rates and download progress for the heartbeat: reads h.status() for each open
     handle and maps (infohash, path) to (upload_bps, download_bps) plus a per-file progress in [0.0, 1.0],
@@ -88,7 +126,7 @@ class RateSnapshot:
         plan_by_hash, plan_paths = _plan_index(current_plan)
         rates, live_progress, pending, total_download = {}, {}, [], 0
         for infohash, handle in handles.items():
-            snapshot = self._read_handle(infohash, handle, held_by_hash, plan_by_hash, plan_paths)
+            snapshot = _read_handle(infohash, handle, held_by_hash, plan_by_hash, plan_paths)
             if snapshot is None:
                 continue
             handle_rates, handle_progress, handle_pending, down_total = snapshot
@@ -97,39 +135,3 @@ class RateSnapshot:
             pending.extend(handle_pending)
             total_download += down_total
         return rates, live_progress, total_download, pending
-
-    def _read_handle(self, infohash, handle, held_by_hash, plan_by_hash, plan_paths):
-        try:
-            status = handle.status()
-            torrent = handle.torrent_file()
-            torrent_files = torrent.files()
-            raw_progress = handle.file_progress(lt.torrent_handle.piece_granularity)
-            up_total = int(status.upload_rate)
-            down_total = int(status.download_rate)
-            held, plan_files = _list_files(infohash, torrent, held_by_hash, plan_by_hash)
-            if not held and not plan_files:
-                return None
-            listed = [(entry.path, index) for entry, index in held] + [(pf.path, i) for pf, i in plan_files]
-            up_by_path, down_by_path, per_file_progress = _divide_rates(
-                up_total, down_total, listed, torrent_files, raw_progress
-            )
-            handle_rates = {}
-            handle_progress = {}
-            handle_pending = []
-            for entry, _i in held:
-                key = (infohash, entry.path)
-                handle_rates[key] = (up_by_path[entry.path], down_by_path.get(entry.path, 0))
-                # a held file the plan does not name is complete and still reports 1.0
-                handle_progress[key] = (
-                    per_file_progress[entry.path] if entry.path in plan_paths.get(infohash, set()) else 1.0
-                )
-            for plan_file, _i in plan_files:
-                key = (infohash, plan_file.path)
-                handle_rates[key] = (up_by_path[plan_file.path], down_by_path.get(plan_file.path, 0))
-                handle_progress[key] = per_file_progress[plan_file.path]
-                handle_pending.append(
-                    SimpleNamespace(path=plan_file.path, file_root=plan_file.file_root, infohash=infohash)
-                )
-            return handle_rates, handle_progress, handle_pending, down_total
-        except Exception:  # one unreadable handle is absent; the beat still posts
-            return None
