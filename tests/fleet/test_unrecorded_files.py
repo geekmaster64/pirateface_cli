@@ -108,7 +108,7 @@ class UnrecordedFilesCountTests(unittest.TestCase):
         self.assertEqual(occupied_bytes(self.fleet, held.entries), 10 * BLOCK)
 
     def test_resume_data_is_not_unrecorded(self):
-        _write(self.fleet / RESUME_DIR / f"{A}.json", 1)
+        _write(self.fleet / RESUME_DIR / f"{A}.resume", 1)
         held = _store(self.fleet, _held())
         self.assertEqual(unrecorded(self.fleet, held.entries), [])
         self.assertEqual(occupied_bytes(self.fleet, held.entries), 10 * BLOCK)

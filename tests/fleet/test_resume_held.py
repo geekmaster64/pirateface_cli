@@ -3,11 +3,12 @@
 A clean stop's resume data skips that check when the files still match. A same-length overwrite does not.
 """
 
-import base64
-import json
+import contextlib
 import os
+import shutil
 import signal
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -18,16 +19,12 @@ import libtorrent as lt
 
 from pirateface.client import alerts
 from pirateface.client.files import _file_index
-from pirateface.fleet import plan, runner
-from pirateface.fleet.resume import (
-    _parse_record,
-    _resume_cap,
-    attach_resume,
-    note_verified,
-    prune_resume,
-    save_resume,
-)
+from pirateface.fleet import plan, resume, runner
+from pirateface.fleet.plan import PlanFile, PlanModel
+from pirateface.fleet.resume import prune_resume, save_resume
 from pirateface.fleet.store import RESUME_DIR, HeldFile, Store
+
+PIECE = 256 * 1024
 
 
 def _held(infohash, name="Name", path="x.bin", size=4, partial=False, repo="org/Name"):
@@ -64,6 +61,8 @@ class ResumeHeldTests(unittest.TestCase):
         self.held = Store(self.fleet)
         self.held.entries = [_held(self.ih, size=len(self.payload))]
         self.handles = {}
+        self.target = target
+        self.saved = self.fleet / RESUME_DIR / f"{self.ih}.resume"
         self.pump = False
         self.session = self._session()
 
@@ -83,20 +82,28 @@ class ResumeHeldTests(unittest.TestCase):
                 "enable_lsd": False,
                 "enable_upnp": False,
                 "enable_natpmp": False,
-                "alert_mask": int(lt.alert.category_t.all_categories),
+                "min_reconnect_time": 0,  # a first connection made too early is tried again at once
+                "max_failcount": 1000,
+                "alert_mask": lt.alert.category_t.status_notification | lt.alert.category_t.storage_notification,
             }
         )
 
     def resume(self, data):
+        with self.site(data):
+            t0 = time.monotonic()
+            runner._resume_held(self.fleet, self.held, self.handles)
+            return time.monotonic() - t0
+
+    @contextlib.contextmanager
+    def site(self, data):
         with (
-            mock.patch.object(runner, "_get_session", return_value=self.session),
+            mock.patch.object(runner, "_get_session", side_effect=lambda: self.session),
+            mock.patch("pirateface.fleet.download._get_session", side_effect=lambda: self.session),
             mock.patch("pirateface.fleet.download.api.TRACKERS", ()),
             mock.patch("pirateface.fleet.download.api.download", return_value=None),
             mock.patch("pirateface.fleet.download.api.torrent_file", return_value=data),
         ):
-            t0 = time.monotonic()
-            runner._resume_held(self.fleet, self.held, self.handles)
-            return time.monotonic() - t0
+            yield
 
     def checked(self):
         h = self.handles[self.ih]
@@ -144,168 +151,241 @@ class ResumeHeldTests(unittest.TestCase):
         self.assertFalse(target.exists())
 
     def test_clean_restart_skips_the_full_check(self):
-        self._save_seeding()
-        self._replace_session()
-        self.resume(self.data)
-        states = self._states(1.0)
+        self._save()
+        states = self._restart()
         self.assertNotIn(lt.torrent_status.checking_files, states)
         self.assertTrue(states & {lt.torrent_status.seeding, lt.torrent_status.finished})
         h = self.handles[self.ih]
-        ti = h.torrent_file()
-        self.assertEqual(h.file_priority(_file_index(ti, "x.bin")), 4)
-        self.assertEqual(h.file_priority(_file_index(ti, "config.json")), 0)
+        self.assertEqual(h.file_priority(_file_index(h.torrent_file(), "config.json")), 0)
+        runner._demote_unverified(self.fleet, self.held, self.handles)
         self.assertFalse(self.held.entries[0].partial)
 
     def test_same_length_overwrite_is_rechecked_and_demoted(self):
-        self._save_seeding()
-        target = self.fleet / self.ih / "Name" / "x.bin"
-        target.write_bytes(b"\xff" + self.payload[1:])
-        now = time.time_ns()
-        os.utime(target, ns=(now, now + 1_000_000_000))
-        self._replace_session()
-        self.resume(self.data)
-        states = self._states(2.0)
-        self.assertIn(lt.torrent_status.checking_files, states)
-        h = self.checked()
-        self.assertEqual(h.file_priority(_file_index(h.torrent_file(), "x.bin")), 0)
+        self._save()
+        self._change()
+        self.assertIn(lt.torrent_status.checking_files, self._restart())
+        self.checked()
         runner._demote_unverified(self.fleet, self.held, self.handles)
         self.assertTrue(self.held.entries[0].partial)
 
-    def test_a_file_changed_after_verification_is_not_blessed(self):
-        self.resume(self.data)
-        self.checked()
+    def test_a_change_between_the_check_and_the_next_plan_round_is_not_trusted(self):
+        for name, change in (("overwritten", self._change), ("deleted", self.target.unlink)):
+            with self.subTest(name):
+                self.target.write_bytes(self.payload)
+                self._run_until_checked(change)
+                self.assertFalse(self.saved.exists())
+                self._new_session()
+
+    def test_a_stop_before_the_next_plan_round_saves(self):
+        self._run_until_checked(None)
+        self.assertNotIn(lt.torrent_status.checking_files, self._restart())
+
+    def test_a_change_during_the_save_is_not_trusted(self):
+        self._check()
+        real = alerts.resume_data
+
+        def change_after(h, **kwargs):
+            blob = real(h, **kwargs)
+            self._change()
+            return blob
+
+        with mock.patch.object(alerts, "resume_data", change_after):
+            self.assertEqual(save_resume(self.fleet, self.held, self.handles), 0)
+        self.assertFalse(self.saved.exists())
+
+    def test_one_bad_byte_costs_only_its_own_piece(self):
+        # A v2-only .torrent without piece hashes: a downloader can get them only from the seeder's resume data.
+        # smart-seed refuses these today, so the torrent is added here rather than by the runner.
+        self.payload = b"".join(bytes([i + 1]) * PIECE for i in range(24))
+        src = Path(self.tmp.name) / "v2" / "Name"
+        src.mkdir(parents=True)
+        (src / "x.bin").write_bytes(self.payload)
+        (src / "z.bin").write_bytes(b"z")
+        fs = lt.file_storage()
+        lt.add_files(fs, str(src))
+        ct = lt.create_torrent(fs, PIECE, flags=lt.create_torrent.v2_only)
+        lt.set_piece_hashes(ct, str(src.parent))
+        torrent = ct.generate()
+        del torrent[b"piece layers"]
+        data = lt.bencode(torrent)
+        self.ih = str(lt.torrent_info(data).info_hashes().v2)
+        self.held.entries = [_held(self.ih, size=len(self.payload))]
+        shutil.copytree(src, self.fleet / self.ih / "Name")
+        self.target = self.fleet / self.ih / "Name" / "x.bin"
+
+        def params(folder):
+            atp = lt.add_torrent_params()
+            atp.ti, atp.save_path = lt.torrent_info(data), str(folder)
+            return atp
+
+        resume.expect(self.fleet, self.ih, lt.torrent_info(data))
+        self.handles[self.ih] = self.session.add_torrent(params(self.fleet / self.ih))
+        self._wait_for(lambda: self.handles[self.ih].status().is_seeding)
         alerts.start_pump(self.session, False)
         self.pump = True
-        self.assertEqual(note_verified(self.fleet, self.handles), 1)
-        target = self.fleet / self.ih / "Name" / "x.bin"
-        target.write_bytes(b"\xff" + self.payload[1:])
-        now = time.time_ns()
-        os.utime(target, ns=(now, now + 1_000_000_000))
-        self.assertEqual(save_resume(self.fleet, self.held, self.handles), 0)
-        self.assertFalse((self.fleet / RESUME_DIR / f"{self.ih}.resume").exists())
-
-    def test_unreadable_resume_is_dropped_and_checked(self):
-        path = self.fleet / RESUME_DIR / f"{self.ih}.json"
-        path.parent.mkdir(parents=True)
-        path.write_bytes(b"not json")
-        self.resume(self.data)
-        self.assertFalse(path.exists())
-        h = self.checked()
-        progress = h.file_progress(lt.torrent_handle.piece_granularity)
-        self.assertEqual(progress[_file_index(h.torrent_file(), "x.bin")], len(self.payload))
-        runner._demote_unverified(self.fleet, self.held, self.handles)
-        self.assertFalse(self.held.entries[0].partial)
-
-    def test_evicting_the_last_file_drops_resume_data(self):
-        path = self.fleet / RESUME_DIR / f"{self.ih}.json"
-        path.parent.mkdir(parents=True)
-        path.write_bytes(b"{}")
-        with mock.patch.object(runner, "_get_session", return_value=self.session):
-            runner._evict(self.held.entries[0], self.fleet, self.held, self.handles)
-        self.assertFalse(path.exists())
-        self.assertFalse((self.fleet / RESUME_DIR).exists())
-
-    def test_legacy_base64_resume_skips_the_full_check(self):
-        self._save_seeding()
-        binary = self.fleet / RESUME_DIR / f"{self.ih}.resume"
-        blob, files = _parse_record(binary.read_bytes())
-        legacy = self.fleet / RESUME_DIR / f"{self.ih}.json"
-        legacy.write_text(json.dumps({"files": files, "resume": base64.b64encode(blob).decode("ascii")}))
-        binary.unlink()
-        self._replace_session()
-        self.resume(self.data)
-        states = self._states(1.0)
-        self.assertNotIn(lt.torrent_status.checking_files, states)
-        self.assertTrue(states & {lt.torrent_status.seeding, lt.torrent_status.finished})
-
-    def test_oversized_resume_is_left_and_checked(self):
-        path = self.fleet / RESUME_DIR / f"{self.ih}.resume"
-        path.parent.mkdir(parents=True)
-        path.write_bytes(b"\x00" * (_resume_cap(0) + 1024 * 1024 + 1))
-        self.resume(self.data)
-        self.assertTrue(path.is_file())
-        self.assertIn(lt.torrent_status.checking_files, self._states(2.0))
-
-    def test_startup_prune_drops_resume_for_torrents_not_held(self):
-        stale = self.fleet / RESUME_DIR / f"{'b' * 40}.resume"
-        kept = self.fleet / RESUME_DIR / f"{self.ih}.json"
-        stale.parent.mkdir(parents=True)
-        stale.write_bytes(b"PFR1")
-        kept.write_bytes(b"{}")
-        self.assertEqual(prune_resume(self.fleet, self.held), 1)
-        self.assertFalse(stale.exists())
-        self.assertTrue(kept.is_file())
-
-    def test_attach_starts_from_the_resume_data(self):
-        self._save_seeding()
-        blob, _files = _parse_record((self.fleet / RESUME_DIR / f"{self.ih}.resume").read_bytes())
-        parsed = lt.read_resume_data(blob)
-        atp = lt.add_torrent_params()
-        atp.ti = lt.torrent_info(self.data)
-        atp.save_path = "save-path"
-        atp.flags = lt.torrent_flags.default_dont_download
-        atp.trackers = ["http://tracker.example/announce"]
-        with mock.patch("pirateface.fleet.resume.lt.read_resume_data", return_value=parsed):
-            resumed = attach_resume(atp, self.fleet, self.ih, self.held.entries)
-        self.assertIs(resumed, parsed)
-        self.assertEqual(resumed.save_path, "save-path")
-        self.assertEqual(int(resumed.flags), int(atp.flags))
-        self.assertEqual(list(resumed.trackers), ["http://tracker.example/announce"])
-        self.assertEqual(bytes(resumed.have_pieces), bytes(parsed.have_pieces))
-        self.assertEqual(list(resumed.file_priorities), list(parsed.file_priorities))
-        for name in ("merkle_trees", "merkle_tree", "verified_pieces", "unfinished_pieces"):
-            if hasattr(parsed, name):
-                self.assertEqual(getattr(resumed, name), getattr(parsed, name))
-
-    def test_save_flushes_the_disk_cache(self):
-        self.resume(self.data)
-        self.checked()
-        alerts.start_pump(self.session, False)
-        self.pump = True
-        self.assertEqual(note_verified(self.fleet, self.handles), 1)
-        flags = int(lt.save_resume_flags_t.flush_disk_cache)
-        with mock.patch("pirateface.fleet.resume.alerts.resume_data", return_value=b"ok") as called:
-            self.assertEqual(save_resume(self.fleet, self.held, self.handles), 1)
-        self.assertEqual(int(called.call_args.kwargs["flags"]), flags)
-
-    def test_cap_is_at_least_8_mib_and_one_percent(self):
-        floor = 8 * 1024 * 1024
-        self.assertEqual(_resume_cap(0), floor)
-        self.assertEqual(_resume_cap(4 * 1024**3), (4 * 1024**3) // 100)
-
-    def _save_seeding(self):
-        self.resume(self.data)
-        h = self.checked()
-        ti = h.torrent_file()
-        wanted = [0] * ti.num_files()
-        wanted[_file_index(ti, "x.bin")] = 4
-        h.prioritize_files(wanted)
-        self.checked()
-        alerts.start_pump(self.session, False)
-        self.pump = True
-        self.assertEqual(note_verified(self.fleet, self.handles), 1)
         self.assertEqual(save_resume(self.fleet, self.held, self.handles), 1)
-        self.assertTrue((self.fleet / RESUME_DIR / f"{self.ih}.resume").is_file())
+        before = self.target.stat()
+        self._change()
+        os.utime(self.target, ns=(before.st_atime_ns, before.st_mtime_ns))  # so the resume data is still used
+        self._new_session()
+        resumed = resume.attach_resume(params(self.fleet / self.ih), self.fleet, self.ih)
+        self.handles[self.ih] = self.session.add_torrent(resumed)
+        self._wait_for(lambda: self.handles[self.ih].status().is_seeding)
 
-    def _replace_session(self):
+        peer, failed = self._session(), []
+        download = peer.add_torrent(params(Path(self.tmp.name) / "peer"))
+
+        def rejected():
+            download.connect_peer(("127.0.0.1", self.session.listen_port()))
+            peer.wait_for_alert(200)
+            new = [int(a.piece_index) for a in peer.pop_alerts() if isinstance(a, lt.hash_failed_alert)]
+            failed.extend(new)
+            return failed and not new
+
+        self._wait_for(rejected)
+        self.assertEqual(set(failed), {0})
+
+    def test_a_fetched_file_is_saved_but_a_refetch_of_a_deleted_one_is_not(self):
+        self._check()
+        seed = self._session()
+        atp = lt.add_torrent_params()
+        atp.ti, atp.save_path = lt.torrent_info(self.data), str(Path(self.tmp.name) / "src")
+        seed.add_torrent(atp)
+        self._fetch("config.json", 2, seed)
+        self.assertEqual(save_resume(self.fleet, self.held, self.handles), 1)
+        self.saved.unlink()
+        # libtorrent still counts these pieces as present, so this fetch ends without writing the file again
+        self.target.unlink()
+        self._fetch("x.bin", len(self.payload), seed)
+        self.assertEqual(save_resume(self.fleet, Store(self.fleet, self.held.entries), self.handles), 0)
+
+    def test_damaged_resume_data_is_checked(self):
+        self._save()
+        data = self.saved.read_bytes()
+        for name, damaged in (("empty", b""), ("cut short", data[: len(data) // 2]), ("not ours", b"\xff" * 99)):
+            with self.subTest(name):
+                self.saved.write_bytes(damaged)
+                self.assertIn(lt.torrent_status.checking_files, self._restart())
+                self.checked()
+
+    def test_size_cap(self):
+        ti = mock.Mock()
+        for size, cap in ((0, 8 << 20), (4 << 30, (4 << 30) // 100)):
+            ti.total_size.return_value = size
+            self.assertEqual(resume._cap(ti), cap)
+        self._save()
+        with mock.patch.object(resume, "_MIN_CAP", 0):
+            self.assertIn(lt.torrent_status.checking_files, self._restart())
+            self.checked()
+            self.saved.unlink()
+            alerts.start_pump(self.session, False)
+            self.pump = True
+            self.assertEqual(save_resume(self.fleet, self.held, self.handles), 0)
+        self.assertFalse(self.saved.exists())
+
+    @unittest.skipUnless(os.name == "posix", "Windows has no file mode")
+    def test_only_this_user_can_read_resume_data(self):
+        self._save()
+        self.assertEqual(self.saved.stat().st_mode & 0o777, 0o600)
+
+    def test_prune_keeps_only_resume_data_of_held_torrents(self):
+        self._save()
+        other = self.saved.with_name(f"{'b' * 40}.resume")
+        killed_save = self.saved.with_name(f".{'c' * 32}.part")
+        for path in (other, killed_save):
+            path.write_bytes(b"x")
+        prune_resume(self.fleet, self.held)
+        self.assertEqual(list(self.saved.parent.iterdir()), [self.saved])
+        self.held.entries = []
+        prune_resume(self.fleet, self.held)
+        self.assertEqual(list(self.saved.parent.iterdir()), [])
+
+    def _wait_for(self, condition):
+        end = time.monotonic() + 30
+        while not condition():
+            self.assertLess(time.monotonic(), end, "timed out")
+            time.sleep(0.05)
+
+    def _change(self):
+        """Same length, one byte different, another modification time."""
+        before = self.target.stat().st_mtime_ns
+        self.target.write_bytes(bytes([self.payload[0] ^ 255]) + self.payload[1:])
+        os.utime(self.target, ns=(before, before + 1_000_000_000))
+
+    def _check(self):
+        self.resume(self.data)
+        self.checked()
+        alerts.start_pump(self.session, False)
+        self.pump = True
+
+    def _save(self):
+        self._check()
+        self.assertEqual(save_resume(self.fleet, self.held, self.handles), 1)
+
+    def _new_session(self):
         if self.pump:
             alerts.stop_pump()
             self.pump = False
-        for h in list(self.handles.values()):
-            with mock.patch.object(runner, "_get_session", return_value=self.session):
-                self.session.remove_torrent(h)
+        for h in self.handles.values():
+            self.session.remove_torrent(h)
         self.handles.clear()
-        del self.session
         self.session = self._session()
 
-    def _states(self, seconds):
-        h = self.handles[self.ih]
-        states = set()
-        end = time.monotonic() + seconds
-        while time.monotonic() < end:
-            states.add(h.status().state)
-            time.sleep(0.01)
-        return states
+    def _restart(self):
+        """The states the held torrent goes through in a new session, up to the end of its check."""
+        self._new_session()
+        self.resume(self.data)
+        self.checked()
+        return {a.state for a in self.session.pop_alerts() if isinstance(a, lt.state_changed_alert)}
+
+    def _run_until_checked(self, change):
+        """A real run whose check ends while it waits for the next plan round. change happens after that; then the
+        run goes through one more round and stops. Without a change it stops at once."""
+        self.session.apply_settings({"active_checking": 0})
+        alerts.start_pump(self.session, False)
+        self.pump = True
+        waits = []
+
+        def wait(_seconds):
+            waits.append(1)
+            if len(waits) == 1:
+                self.assertIn(self.handles[self.ih].status().state, runner._CHECKING)
+                self.session.apply_settings({"active_checking": 1})
+                self.checked()
+                if change:
+                    change()
+                    return
+            raise KeyboardInterrupt
+
+        nothing = SimpleNamespace(models=(), allocated_bytes=0, evict=())
+        with (
+            self.site(self.data),
+            mock.patch.object(runner.heartbeat, "send"),
+            mock.patch.object(runner.heartbeat, "start"),
+            mock.patch.object(runner.plan, "fetch", return_value=nothing),
+            mock.patch.object(runner, "time", SimpleNamespace(sleep=wait)),
+            self.assertRaises(SystemExit),
+        ):
+            held = Store(self.fleet, list(self.held.entries))
+            runner._seed(SimpleNamespace(budget=1 << 30), self.fleet, held, self.handles, None, "node", None)
+
+    def _fetch(self, path, size, seed):
+        file = PlanFile(path=path, file_root="", size_bytes=size, seeders=1, leechers=0)
+        job = SimpleNamespace(model=PlanModel("org/Name", self.ih, "test", (file,)), files=(file,))
+        done = threading.Event()
+
+        def connect():
+            while not done.wait(0.2):
+                self.handles[self.ih].connect_peer(("127.0.0.1", seed.listen_port()))
+
+        thread = threading.Thread(target=connect, daemon=True)
+        thread.start()
+        try:
+            with self.site(self.data):
+                runner._fetch(job, self.fleet, self.held, self.handles)
+        finally:
+            done.set()
+            thread.join()
 
 
 class SeedStopTests(unittest.TestCase):

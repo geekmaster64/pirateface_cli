@@ -82,7 +82,7 @@ An interrupted run resumes its private checkpoint while the lease is active. A n
 
 The worker keeps sending renewal requests during submission and retry delays. If the lease expires before Pirate Face confirms the result, the worker checks the public catalogue for an approved torrent matching the infohash, repository and revision. A match confirms availability. Only Pirate Face can confirm who got credit. If the lookup is inconclusive, the worker keeps the hashes for a matching lease. Starting a different job replaces that checkpoint.
 
-When `pf smart-seed` stops cleanly, it saves resume data for torrents that finished checking and whose files still have the size and modification time from that check. The next start re-adds those torrents without reading the files again when every recorded file still matches. A file that changed while Smart Seeding was running, or a torrent with no resume data, is checked as before. During that check, disk activity can be high even if nothing is uploading. On a large seed directory, allow the check to finish before treating the lack of uploads as a stall.
+When `pf smart-seed` stops cleanly, it saves resume data for torrents that finished checking and whose files have not changed since that check began. The next start re-adds those torrents without reading the files again, as long as every file still has the same size and modification time. Any other torrent is checked as before. During that check, disk activity can be high even if nothing is uploading. On a large seed directory, allow the check to finish before treating the lack of uploads as a stall.
 
 Run `pf <command> --help` for every flag.
 

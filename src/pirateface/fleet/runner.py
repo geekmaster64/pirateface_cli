@@ -23,7 +23,7 @@ from pirateface.fleet import apply, heartbeat, plan
 from pirateface.fleet.download import FetchError, _torrent_params, fetch_model
 from pirateface.fleet.node import node_id
 from pirateface.fleet.rates import RateSnapshot
-from pirateface.fleet.resume import attach_resume, discard_resume, note_verified, prune_resume, save_resume
+from pirateface.fleet.resume import attach_resume, expect, prune_resume, save_resume
 from pirateface.fleet.stats import reporting
 from pirateface.fleet.store import (
     STAGE,
@@ -100,7 +100,6 @@ def _seed(args, fleet_dir, held, handles, stats, node, name):
         try:
             prune_resume(fleet_dir, held)
             _resume_held(fleet_dir, held, handles)
-            note_verified(fleet_dir, handles)
             plan_box = {}
             live = RateSnapshot(handles, plan_box)
             heartbeat.send(args.budget, held.entries, live, node, name)  # the first beat, before the first plan
@@ -157,9 +156,7 @@ def _loop(args, fleet_dir, held, current, handles, live, plan_box, stats, node, 
     backoff = BACKOFF_START
     while True:
         try:
-            note_verified(fleet_dir, handles)
             _apply(args.budget, current, fleet_dir, held, handles, stats)
-            note_verified(fleet_dir, handles)
             if stats:
                 stats.phase("refreshing")
             nxt = plan.fetch(args.budget, held.held_roots(), node, name)
@@ -198,13 +195,13 @@ def _apply(budget_bytes, current, fleet_dir, held, handles, stats=None):
     """One plan applied: prune entries whose files are gone, evict only what frees space for named
     higher-priority files, fetch the missing files, and record what was placed."""
     held.entries = [entry for entry in held.entries if on_disk(fleet_dir, entry)]
-    prune_resume(fleet_dir, held)
     _demote_unverified(fleet_dir, held, handles)
     decision = apply.decide(current, held.entries, budget_bytes, fleet_dir, built_here(fleet_dir, held.entries))
     if stats:
         stats.begin_plan(len(decision.skipped))
     for entry in decision.evictions:
         _evict(entry, fleet_dir, held, handles)
+    prune_resume(fleet_dir, held)
     for job in decision.jobs:
         if stats:
             stats.phase("fetching")
@@ -314,15 +311,15 @@ def _resume_held(fleet_dir, held, handles):
         atp.flags |= lt.torrent_flags.default_dont_download
         # Resume data is folded in only after the .torrent is known, so its files can be matched first.
         # The returned params are read_resume_data's object, so its hash trees are added with the piece lists.
-        resumed = attach_resume(atp, fleet_dir, infohash, held.entries)
+        resumed = attach_resume(atp, fleet_dir, infohash) if ti is not None else None
         if resumed is not None:
             atp = resumed
             trusted += 1
+        elif ti is not None:
+            expect(fleet_dir, infohash, ti)  # before the check reads the files
         h = _get_session().add_torrent(atp)
         handles[infohash] = h
         added += 1
-        if resumed is not None:
-            note_verified(fleet_dir, {infohash: h})
     if added and trusted == added:
         print(f"[pirateface] smart-seed: re-added {added} held torrents from saved resume data")
     elif added and trusted:
@@ -377,7 +374,6 @@ def _evict(entry, fleet_dir, held, handles):
         file_path(fleet_dir, entry).unlink()
         print(f"[pirateface] smart-seed: evicted {entry.repo_id} {entry.path} ({ui.gb(entry.size_bytes)})")
     if not any(other.infohash == entry.infohash for other in held.entries):
-        discard_resume(fleet_dir, entry.infohash)
         handle = handles.pop(entry.infohash, None)
         if handle is not None:
             with contextlib.suppress(Exception):
@@ -425,19 +421,18 @@ def _fetch(job, fleet_dir, held, handles, stats=None):
         placed = getattr(e, "placed", ())
         partials = getattr(e, "partials", ())
     if not name:
-        _release_if_unheld(fleet_dir, model.infohash, held, handles)
+        _release_if_unheld(model.infohash, held, handles)
         return
     _record_fetched(held, model, name, placed, partials)
     if failed:
-        _release_if_unheld(fleet_dir, model.infohash, held, handles)
+        _release_if_unheld(model.infohash, held, handles)
 
 
-def _release_if_unheld(fleet_dir, infohash, held, handles):
+def _release_if_unheld(infohash, held, handles):
     """Drop a failed fetch's torrent from the session when nothing of it is held. A stalled handle otherwise stays
     for the life of the process with the merkle trees libtorrent allocated for it; the next fetch adds it again."""
     if any(entry.infohash == infohash for entry in held.entries):
         return
-    discard_resume(fleet_dir, infohash)
     h = handles.pop(infohash, None)
     if h is not None:
         with contextlib.suppress(Exception):
