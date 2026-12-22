@@ -130,6 +130,7 @@ With `--once`, errors that normally trigger `retrying` end the run as `failed`. 
 - Nothing that was downloaded is deleted to make room for a build. New downloads leave the rest of the share free, until no model was kept for two hours.
 - A build is never interrupted for a plan check, so new downloads wait until it is finished. Seeding goes on. `--max-size GiB` limits how big a model it takes (default: the server's 500 GiB cap, 0 for any size).
 - `pf seed --budget 0 --build` only builds and submits: it downloads nothing, keeps nothing it builds, and goes on seeding the files already in the directory.
+- `--hashing-threads N` (or `PF_HASHING_THREADS`) and `--connections N` apply to these builds. The defaults are one file at a time and 4 HTTP connections per file. Connections can be 1 to 8. A single large file still uses one hashing thread.
 - Without `--build` nothing is built, and models built earlier stay and are seeded.
 - The startup line names the worker. `pf work --drain --name NAME` stops its builds and leaves the seeding running.
 

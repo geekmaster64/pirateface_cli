@@ -134,10 +134,11 @@ def run(args):
         or args.max_up is not None
         or args.unrecorded is not None
         or args.stats_dir is not None
+        or args.connections is not None
     ):
         sys.exit(
-            "error: --build, --dir, --max-down, --max-size, --max-up, --stats-dir and --unrecorded require --budget: "
-            "pf seed --budget SIZE activates Smart Seeding"
+            "error: --build, --connections, --dir, --max-down, --max-size, --max-up, --stats-dir and --unrecorded "
+            "require --budget: pf seed --budget SIZE activates Smart Seeding"
         )
     from pirateface.seed import command
 

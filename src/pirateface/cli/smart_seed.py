@@ -1,7 +1,7 @@
 import argparse
 import sys
 
-from pirateface.cli.arguments import _budget_or_zero, _max_size, _swarm_rate, _work_name
+from pirateface.cli.arguments import _budget_or_zero, _connections, _hashing_threads, _max_size, _swarm_rate, _work_name
 
 _SMART_SEED_DESCRIPTION = (
     "Smart Seeding pledges a disk budget. The node downloads the individual model files the network "
@@ -77,6 +77,13 @@ def _add_smart_seed_options(fl, budget_required=True):
         help="optional label for this Smart Seeding node, sent with every beat and plan request "
         "(1 to 24 letters, digits, . _ -)",
     )
+    fl.add_argument(
+        "--connections",
+        type=_connections,
+        default=None,
+        metavar="N",
+        help="with --build: HTTP connections that fetch each file from Hugging Face at once, 1 to 8 (default 4)",
+    )
 
 
 def register(sub):
@@ -87,11 +94,22 @@ def register(sub):
         description=_SMART_SEED_DESCRIPTION,
     )
     _add_smart_seed_options(fl)
+    fl.add_argument(
+        "--hashing-threads",
+        type=_hashing_threads,
+        default=None,
+        metavar="N",
+        help="with --build: hash up to N files at once (1 to 256; default: 1, or PF_HASHING_THREADS)",
+    )
 
 
 def run(args):
     if args.max_size is not None and not args.build:
         sys.exit("error: --max-size requires --build")
+    if getattr(args, "connections", None) is not None and not args.build:
+        sys.exit("error: --connections requires --build")
+    if getattr(args, "hashing_threads", None) is not None and not args.build:
+        sys.exit("error: --hashing-threads requires --build when a budget is set")
     if not args.budget and not args.build:
         sys.exit("error: --budget 0 needs --build; to download and seed, use a budget above zero bytes")
     from pirateface import fleet

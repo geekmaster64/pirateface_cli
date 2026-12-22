@@ -18,10 +18,12 @@ from pirateface.client import api
 from pirateface.config import API
 from pirateface.fleet import store
 from pirateface.fleet.node import node_id
+from pirateface.seed.submit.helpers import hashing_threads
 from pirateface.work import control, drain, keep, site, state
 from pirateface.work.renewal import submission_wait
 from pirateface.work.runner import LoopState, _spread, _step
 from pirateface.work.runner.jobs import _release
+from pirateface.work.source import CONNECTIONS
 
 BUILD_SHARE = 0.25  # the most of --budget that built models may take: they are never removed automatically
 HOLD_SECONDS = 2 * 3600  # how long downloads leave that share free after the last model that was kept
@@ -32,6 +34,18 @@ EXIT_SECONDS = 4  # how long a stop waits for the answer to a job request: docke
 def _lane(args, fleet_dir):
     """The name of this node's lease and checkpoint. The site shows it, so it carries only a hash of the node id."""
     return args.name or "seed-" + hashlib.sha256(node_id(fleet_dir).encode()).hexdigest()[:8]
+
+
+def work_options(args, name):
+    """What pf work's step reads while --build runs. Defaults stay one thread and four connections."""
+    connections = getattr(args, "connections", None)
+    return SimpleNamespace(
+        name=name,
+        once=False,
+        idle=300,
+        connections=CONNECTIONS if connections is None else connections,
+        hashing_threads=hashing_threads(getattr(args, "hashing_threads", None)),
+    )
 
 
 class _Keeper(keep.Keeper):
@@ -69,7 +83,7 @@ class Builder:
         self.keeper.handles = handles
         self.max_size = None if args.max_size is None else args.max_size * 1024**3  # 0: any size
         self.max_rate = args.max_down  # already in bytes per second
-        self.options = SimpleNamespace(name=self.name, once=False, idle=300, connections=4, hashing_threads=1)
+        self.options = work_options(args, self.name)
         self.claims = contextlib.ExitStack()
         self.requested = None  # says whether a drain was requested, once this lane's checkpoint is locked
         self.loop = None  # None: read the saved lease first
