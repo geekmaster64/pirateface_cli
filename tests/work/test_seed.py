@@ -15,7 +15,7 @@ from unittest.mock import Mock, patch
 import libtorrent as lt
 
 from pirateface import cli
-from pirateface.fleet import builder, heartbeat, store
+from pirateface.fleet import account, builder, heartbeat, store
 from pirateface.fleet import plan as smart_plan
 from pirateface.fleet import runner as fleet
 from pirateface.fleet.apply import decide
@@ -40,6 +40,8 @@ class SeedWhatIsBuilt(unittest.TestCase):
             (source, "ensure_public_repo", Mock()),
             (heartbeat, "send", Mock()),
             (heartbeat, "start", Mock()),
+            (account, "start", Mock()),
+            (account, "_get_session", lambda: self.session),
             (fleet, "_get_session", lambda: self.session),
             (keep, "_get_session", lambda: self.session),
         ):

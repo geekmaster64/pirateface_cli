@@ -37,11 +37,6 @@ def _get_session():
             "active_seeds": -1,
             # The tracker hands out a 60s interval to peers that are moving data; libtorrent's default floor is 300s.
             "min_announce_interval": 60,
-            # libtorrent announces only the first tier that answers, and only one tracker in that tier.
-            # Smart Seeding puts the account tracker on its own tier; without these it is never contacted,
-            # and of the two public trackers only one would be.
-            "announce_to_all_tiers": True,
-            "announce_to_all_trackers": True,
             # The session destructor waits on UPnP unmapping the router port, which can take 20s+ and outlast Ctrl-C.
             "enable_upnp": False,
             # NAT-PMP opens the same router port by the other protocol, and libtorrent leaves it on. The

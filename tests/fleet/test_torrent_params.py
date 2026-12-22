@@ -49,7 +49,6 @@ class TorrentParamsTests(unittest.TestCase):
             mock.patch("pirateface.fleet.download.api.TRACKERS", ()),
             mock.patch("pirateface.fleet.download.api.download", return_value=by_hash) as dl,
             mock.patch("pirateface.fleet.download.api.torrent_file", return_value=by_repo) as repo,
-            mock.patch("pirateface.fleet.download._account_tracker", return_value=None),
         ):
             atp = download._torrent_params(self.model)
         return atp, dl, repo
@@ -77,7 +76,6 @@ class TorrentParamsTests(unittest.TestCase):
                 mock.patch("pirateface.fleet.download.api.TRACKERS", ()),
                 mock.patch("pirateface.fleet.download.api.download", return_value=None),
                 mock.patch("pirateface.fleet.download.api.torrent_file", side_effect=error),
-                mock.patch("pirateface.fleet.download._account_tracker", return_value=None),
             ):
                 atp = download._torrent_params(self.model)
             self.assertIsNone(atp.ti)

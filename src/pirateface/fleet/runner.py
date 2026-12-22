@@ -19,7 +19,7 @@ from pirateface import config, ui
 from pirateface._internal.key import KEY_FILE, read_key
 from pirateface.client.files import Unsafe, _relative, files_in
 from pirateface.client.torrent.session import _get_session
-from pirateface.fleet import apply, heartbeat, plan
+from pirateface.fleet import account, apply, heartbeat, plan
 from pirateface.fleet.download import FetchError, _torrent_params, fetch_model
 from pirateface.fleet.node import node_id
 from pirateface.fleet.rates import RateSnapshot
@@ -114,6 +114,7 @@ def _run_locked(args, fleet_dir):
 
 
 def _seed(args, fleet_dir, held, handles, stats, node, name, builder):
+    account.start(handles)
     _resume_held(fleet_dir, held, handles)
     plan_box = {}
     live = RateSnapshot(handles, plan_box)

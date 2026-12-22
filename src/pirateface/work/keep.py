@@ -18,7 +18,7 @@ from pirateface._internal.atomic import write_bytes
 from pirateface.client import api
 from pirateface.client.files import files_in
 from pirateface.client.torrent.session import _get_session
-from pirateface.fleet import heartbeat, store
+from pirateface.fleet import account, heartbeat, store
 from pirateface.fleet.node import node_id
 from pirateface.fleet.rates import RateSnapshot
 from pirateface.fleet.runner import (
@@ -97,14 +97,14 @@ class Keeper:
 
     def adopt(self):
         """Move in what was submitted before and drop staged files that nothing can use."""
-        # Opened here so a bad upload setting stops the run now, not after the first build. libtorrent announces only
-        # to the first tier that answers, and the account's own tracker, which counts seeding, is on the last one.
-        _get_session().apply_settings({"announce_to_all_tiers": True, "announce_to_all_trackers": True})
+        # Opened here so a bad upload setting stops the run now, not after the first build.
+        account.announce_everywhere()
         self.finish()
         self.tidy()
 
     def start(self):
         self.adopt()
+        account.start(self.handles)
         _resume_held(self.fleet_dir, self.held, self.handles)
         beat = RateSnapshot(self.handles), node_id(self.fleet_dir), self.name
         heartbeat.send(self.budget, self.entries, *beat)

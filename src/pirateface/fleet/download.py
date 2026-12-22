@@ -5,20 +5,16 @@ open so the session seeds what was downloaded."""
 
 import contextlib
 import re
-import time
 
 import libtorrent as lt
 
 from pirateface import config, ui
-from pirateface._internal.key import KEY_FILE, read_key
 from pirateface.client import alerts, api
-from pirateface.client.api.transport import _get
 from pirateface.client.files import Unsafe, _file_index, files_in
 from pirateface.client.torrent.helpers import _pieces_for, _wait_until
 from pirateface.client.torrent.session import _get_session
 from pirateface.fleet import store
 from pirateface.magnet import _CHECKING, _wait_download
-from pirateface.seed.user import SEEDING_TRACKER
 
 _V1 = re.compile(r"[0-9a-f]{40}")
 _V2 = re.compile(r"[0-9a-f]{64}")
@@ -44,180 +40,9 @@ def _magnet(infohash):
     raise FetchError(f"{infohash} is not a v1 (40-hex) or v2 (64-hex) infohash")
 
 
-# A definitive answer is remembered for the process: no key, or the site answered and there is nothing
-# newer than the saved tracker. A lookup that gets no answer is not. The next torrent this process adds
-# asks again, after a pause that doubles from 30 s to 300 s, the same ladder pf work uses. The pause is
-# not slept here, so a restart that re-adds every held torrent shares one try. The URL is a credential
-# and is never printed.
-_TRACKER_BACKOFF_START = 30
-_TRACKER_BACKOFF_CAP = 300
-_account_tracker_settled = False
-_account_tracker_url = None
-_account_tracker_retry_at = 0.0
-_account_tracker_backoff = _TRACKER_BACKOFF_START
-_account_tracker_retry_noted = False
-
-
-def _now():
-    return time.monotonic()
-
-
-def _saved_tracker_path():
-    return KEY_FILE.parent / "seeding-tracker"
-
-
-def _read_saved_tracker():
-    """The account tracker saved from the last answer, or None. A site outage at startup must not drop it."""
-    try:
-        url = _saved_tracker_path().read_text().strip()
-    except OSError:
-        return None
-    return url if SEEDING_TRACKER.fullmatch(url) else None
-
-
-def _save_tracker(url):
-    """Remember the account tracker beside the key, owner-only. The next start can announce it if the site is down."""
-    path = _saved_tracker_path()
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with contextlib.suppress(OSError):
-            path.parent.chmod(0o700)
-        path.touch(mode=0o600)
-        path.write_text(url + "\n")
-        with contextlib.suppress(OSError):
-            path.chmod(0o600)
-    except OSError:
-        pass
-
-
-def _fetch_account_tracker():
-    """The :6970 URL /api/trackers returns for this key, or None when the site answered without one.
-
-    Raises api.Unreachable when this call got no answer. api.trackers() hides that case by substituting
-    the public pair, which a long-running smart-seed must not remember as "there is no account tracker".
-    A refused key (4xx) is an answer: there is no tracker to announce."""
-    key = read_key()
-    if not key:
-        return None
-    try:
-        status, body = _get(
-            f"{api.API}/api/trackers",
-            15,
-            headers={"Authorization": f"Bearer {key}"},
-        )
-    except api.Unreachable:
-        raise
-    except Exception as exc:
-        raise api.Unreachable(f"could not reach {api.API}") from exc
-    if status >= 400:
-        return None
-    urls = [
-        part for part in body.decode(errors="replace").split() if part.startswith(("udp://", "http://", "https://"))
-    ]
-    for url in reversed(urls):
-        if SEEDING_TRACKER.fullmatch(url):
-            return url
-    return None
-
-
-def _schedule_tracker_retry(now):
-    global _account_tracker_retry_at, _account_tracker_backoff
-    _account_tracker_retry_at = now + _account_tracker_backoff
-    _account_tracker_backoff = min(_account_tracker_backoff * 2, _TRACKER_BACKOFF_CAP)
-
-
-def _note_tracker_retry(saved):
-    """One line for an unanswered lookup. A saved tracker keeps being announced until a later try."""
-    global _account_tracker_retry_noted
-    if _account_tracker_retry_noted:
-        return
-    _account_tracker_retry_noted = True
-    if saved:
-        print(
-            "[pirateface] smart-seed: Pirate Face did not answer; "
-            "announcing the saved account seeding tracker and retrying",
-            flush=True,
-        )
-        return
-    print(
-        "[pirateface] smart-seed: Pirate Face did not answer; "
-        "announces stay on the public trackers until the lookup succeeds",
-        flush=True,
-    )
-
-
-def _settle_account_tracker(url, message):
-    """Remember a definitive result for the rest of the process. message is said once, and may be None."""
-    global _account_tracker_settled, _account_tracker_url
-    _account_tracker_settled = True
-    _account_tracker_url = url
-    if message:
-        print(message, flush=True)
-    return url
-
-
-def _account_tracker():
-    """This process's account seeding tracker.
-
-    No key is settled as None and nothing is said: seeding without an account is allowed. A site answer
-    with no account tracker is settled too, once, because announces on the public trackers alone earn no
-    seeding points. A lookup that gets no answer is not settled. It is retried on a later add, after a
-    doubling pause, and a tracker saved from an earlier run is announced until an answer arrives."""
-    if _account_tracker_settled:
-        return _account_tracker_url
-    if not read_key():
-        return _settle_account_tracker(None, None)
-    now = _now()
-    if now < _account_tracker_retry_at:
-        return _read_saved_tracker()
-    try:
-        fresh = _fetch_account_tracker()
-    except api.Unreachable:
-        saved = _read_saved_tracker()
-        _note_tracker_retry(saved)
-        _schedule_tracker_retry(now)
-        return saved
-    if fresh:
-        _save_tracker(fresh)
-        return _settle_account_tracker(fresh, "[pirateface] smart-seed: account seeding tracker will be announced")
-    saved = _read_saved_tracker()
-    if saved and not _account_tracker_retry_noted:
-        return _settle_account_tracker(
-            saved,
-            "[pirateface] smart-seed: Pirate Face did not return an account seeding tracker; announcing the saved one",
-        )
-    if saved:
-        return _settle_account_tracker(saved, None)
-    return _settle_account_tracker(
-        None,
-        "[pirateface] smart-seed: Pirate Face did not return an account seeding tracker; "
-        "announces stay on the public trackers and this run earns no seeding points",
-    )
-
-
-def _attach_account_tracker(atp):
-    """Add this account's :6970 tracker on its own tier.
-
-    Seeding points are counted from announces on that tracker. libtorrent merges atp.trackers with the
-    trackers already in the .torrent and, when they share a tier, announces only the first that answers.
-    The account URL then never hears from the node. Its own tier, with the session announcing every tier,
-    is what makes the announce happen. Trackers sit outside the info dict, so the infohash does not change.
-    """
-    extra = _account_tracker()
-    trackers = [str(url) for url in atp.trackers]
-    if extra and extra not in trackers:
-        trackers.append(extra)
-    atp.trackers = trackers
-    # Only when the account tracker is there. Splitting the public pair into tiers without it would make
-    # libtorrent skip the second public tracker on a session that does not announce every tier.
-    if extra:
-        atp.tracker_tiers = list(range(len(trackers)))
-
-
 def _torrent_params(model, saved=None):
-    """Add-torrent params for one plan model: the site's public trackers, the account seeding tracker when
-    a key is saved, plus the site's .torrent when it is listed there so the commit-pinned web seed and file
-    list are known without waiting on a peer.
+    """Add-torrent params for one plan model: the site's public trackers, plus the site's .torrent when
+    it is listed there so the commit-pinned web seed and file list are known without waiting on a peer.
     saved: the .torrent kept for a model built here, used first: the site may have no copy of it, and the repo's
     listed .torrent may be another revision."""
     atp = lt.parse_magnet_uri(_magnet(model.infohash))
@@ -245,7 +70,6 @@ def _torrent_params(model, saved=None):
             hashes = ti.info_hashes()
             if str(hashes.v1) == model.infohash or (hashes.has_v2() and str(hashes.v2) == model.infohash):
                 atp.ti = ti
-    _attach_account_tracker(atp)
     return atp
 
 
