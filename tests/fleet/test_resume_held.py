@@ -172,13 +172,24 @@ class ResumeHeldTests(unittest.TestCase):
         for name, change in (("overwritten", self._change), ("deleted", self.target.unlink)):
             with self.subTest(name):
                 self.target.write_bytes(self.payload)
-                self._run_until_checked(change)
+                self._run(change)
                 self.assertFalse(self.saved.exists())
                 self._new_session()
 
     def test_a_stop_before_the_next_plan_round_saves(self):
-        self._run_until_checked(None)
+        self._run()
         self.assertNotIn(lt.torrent_status.checking_files, self._restart())
+
+    @unittest.skipUnless(os.name == "posix", "SIGTERM ends the process on Windows")
+    def test_sigterm_saves_and_exits_clean(self):
+        before = signal.getsignal(signal.SIGTERM)
+        self.assertEqual(self._run(stop=signal.SIGTERM).code, 0)
+        self.assertTrue(self.saved.is_file())
+        self.assertEqual(signal.getsignal(signal.SIGTERM), before)
+
+    def test_a_failed_first_plan_still_saves(self):
+        self.assertIn("down", self._run(first_plan=plan.Unavailable("down")).code)
+        self.assertTrue(self.saved.is_file())
 
     def test_a_change_during_the_save_is_not_trusted(self):
         self._check()
@@ -338,36 +349,52 @@ class ResumeHeldTests(unittest.TestCase):
         self.checked()
         return {a.state for a in self.session.pop_alerts() if isinstance(a, lt.state_changed_alert)}
 
-    def _run_until_checked(self, change):
-        """A real run whose check ends while it waits for the next plan round. change happens after that; then the
-        run goes through one more round and stops. Without a change it stops at once."""
+    def _run(self, change=None, stop=KeyboardInterrupt, first_plan=None):
+        """A real run whose check ends while it waits for the next plan round. change happens after that, and the run
+        goes through one more round before it stops. Without a change it stops at once."""
         self.session.apply_settings({"active_checking": 0})
         alerts.start_pump(self.session, False)
         self.pump = True
         waits = []
 
+        def finish_check():
+            self.assertIn(self.handles[self.ih].status().state, runner._CHECKING)
+            self.session.apply_settings({"active_checking": 1})
+            self.checked()
+
         def wait(_seconds):
             waits.append(1)
             if len(waits) == 1:
-                self.assertIn(self.handles[self.ih].status().state, runner._CHECKING)
-                self.session.apply_settings({"active_checking": 1})
-                self.checked()
+                finish_check()
                 if change:
-                    change()
-                    return
-            raise KeyboardInterrupt
+                    return change()
+            if stop is KeyboardInterrupt:
+                raise stop
+            os.kill(os.getpid(), stop)
 
-        nothing = SimpleNamespace(models=(), allocated_bytes=0, evict=())
+        def fetch(*_args):
+            if first_plan:
+                finish_check()
+                raise first_plan
+            return SimpleNamespace(models=(), allocated_bytes=0, evict=())
+
+        self.held.save()
+        args = SimpleNamespace(budget=1 << 30, stats_dir=None, unrecorded="keep", build=False)
         with (
             self.site(self.data),
             mock.patch.object(runner.heartbeat, "send"),
             mock.patch.object(runner.heartbeat, "start"),
-            mock.patch.object(runner.plan, "fetch", return_value=nothing),
+            mock.patch.object(runner.plan, "fetch", fetch),
             mock.patch.object(runner, "time", SimpleNamespace(sleep=wait)),
-            self.assertRaises(SystemExit),
+            mock.patch.object(runner, "_builder", self._keep_handles),
+            self.assertRaises((SystemExit, KeyboardInterrupt)) as caught,
         ):
-            held = Store(self.fleet, list(self.held.entries))
-            runner._seed(SimpleNamespace(budget=1 << 30), self.fleet, held, self.handles, None, "node", None)
+            runner._run_locked(args, self.fleet)
+        return caught.exception
+
+    def _keep_handles(self, _args, _fleet_dir, _held, handles):
+        self.handles = handles
+        return contextlib.nullcontext()
 
     def _fetch(self, path, size, seed):
         file = PlanFile(path=path, file_root="", size_bytes=size, seeders=1, leechers=0)
@@ -386,65 +413,3 @@ class ResumeHeldTests(unittest.TestCase):
         finally:
             done.set()
             thread.join()
-
-
-class SeedStopTests(unittest.TestCase):
-    """SIGINT and SIGTERM leave the process through the same save as a normal exit."""
-
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.fleet = Path(self.tmp.name)
-        self.held = Store(self.fleet)
-        self.saved = []
-        self.sigint = signal.getsignal(signal.SIGINT)
-        self.sigterm = signal.getsignal(signal.SIGTERM)
-
-    def tearDown(self):
-        signal.signal(signal.SIGINT, self.sigint)
-        signal.signal(signal.SIGTERM, self.sigterm)
-        self.tmp.cleanup()
-
-    @unittest.skipUnless(os.name == "posix", "SIGTERM ends the process on Windows")
-    def test_sigterm_saves_resume_data_and_exits_clean(self):
-        def _loop(*_args):
-            os.kill(os.getpid(), signal.SIGTERM)
-
-        with self.assertRaises(SystemExit) as caught:
-            self._seed(loop=_loop)
-        self.assertEqual(caught.exception.code, 0)
-        self.assertEqual(self.saved, [True])
-        self.assertEqual(signal.getsignal(signal.SIGTERM), self.sigterm)
-
-    def test_keyboard_interrupt_saves_resume_data_and_exits_clean(self):
-        def _loop(*_args):
-            raise KeyboardInterrupt
-
-        with self.assertRaises(SystemExit) as caught:
-            self._seed(loop=_loop)
-        self.assertEqual(caught.exception.code, 0)
-        self.assertEqual(self.saved, [True])
-
-    def test_failed_first_plan_still_saves_resume_data(self):
-        with self.assertRaises(SystemExit) as caught:
-            self._seed(fetch=plan.Unavailable("down"))
-        self.assertNotEqual(caught.exception.code, 0)
-        self.assertEqual(self.saved, [True])
-        self.assertEqual(signal.getsignal(signal.SIGINT), self.sigint)
-
-    def _seed(self, fetch=None, loop=None):
-        args = SimpleNamespace(budget=1)
-        current = SimpleNamespace(models=[], allocated_bytes=0)
-        fetch_patch = (
-            mock.patch.object(runner.plan, "fetch", side_effect=fetch)
-            if isinstance(fetch, Exception)
-            else mock.patch.object(runner.plan, "fetch", return_value=current)
-        )
-        with (
-            mock.patch.object(runner, "_resume_held"),
-            mock.patch.object(runner, "save_resume", side_effect=lambda *_a, **_k: self.saved.append(True)),
-            mock.patch.object(runner.heartbeat, "send"),
-            mock.patch.object(runner.heartbeat, "start"),
-            fetch_patch,
-            mock.patch.object(runner, "_loop", side_effect=loop),
-        ):
-            runner._seed(args, self.fleet, self.held, {}, None, "node", None)

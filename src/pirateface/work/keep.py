@@ -95,12 +95,16 @@ class Keeper:
     def _verified(self, infohash):
         return {path for path, whole in _checked(self.handles.get(infohash)).items() if whole}
 
-    def start(self):
+    def adopt(self):
+        """Move in what was submitted before and drop staged files that nothing can use."""
         # Opened here so a bad upload setting stops the run now, not after the first build. libtorrent announces only
         # to the first tier that answers, and the account's own tracker, which counts seeding, is on the last one.
         _get_session().apply_settings({"announce_to_all_tiers": True, "announce_to_all_trackers": True})
         self.finish()
         self.tidy()
+
+    def start(self):
+        self.adopt()
         _resume_held(self.fleet_dir, self.held, self.handles)
         beat = RateSnapshot(self.handles), node_id(self.fleet_dir), self.name
         heartbeat.send(self.budget, self.entries, *beat)
@@ -168,15 +172,20 @@ class Keeper:
             os.truncate(path, size)
         return True
 
-    def _check_room(self, size):
+    def room(self):
+        """(this worker's staged bytes, bytes free in the budget, bytes free on the disk)."""
         held = self.held
         held.entries = [entry for entry in held.entries if store.on_disk(self.fleet_dir, entry)]
         _demote_unverified(self.fleet_dir, held, self.handles)
         held.save()
         staged = sum(store.allocated_bytes(path) for path in self.lane.rglob("*") if path.is_file())
+        free = self.budget - store.occupied_bytes(self.fleet_dir, held.entries)
+        return staged, free, shutil.disk_usage(self.fleet_dir).free - DISK_RESERVE
+
+    def _check_room(self, size):
+        staged, free, disk = self.room()
         need = size + api.MAX_TORRENT_BYTES - staged  # the .torrent is saved beside the files
-        free = max(self.budget - store.occupied_bytes(self.fleet_dir, held.entries), 0)
-        disk = shutil.disk_usage(self.fleet_dir).free - DISK_RESERVE
+        free = max(free, 0)
         if free < need:
             self.give_up(
                 f"the budget is full, it needs {ui.gb(need)} and {ui.gb(free)} is free. Raise --budget, "

@@ -57,6 +57,7 @@ pf seed --update-trackers   # add your seeding tracker to torrents already seedi
 pf seed --per-file          # one swarm per shared file (1 MiB+), on by default (--no-per-file to turn off)
 pf seed --budget 200G       # download and seed the most-needed model files, in a dedicated folder
                             # (pf smart-seed --budget 200G is the same command)
+pf seed --budget 200G --build  # also build queued models, submit them under your account, and seed them
 pf submit --repo org/model FOLDER  # package and submit a folder (--dry-run to preview; still writes the output folder)
 pf work                    # build torrents for queued model requests, streamed from Hugging Face
 pf work --seed --budget 500G  # also keep what it builds and seed it, within a disk budget
@@ -121,6 +122,14 @@ With `--once`, errors that normally trigger `retrying` end the run as `failed`. 
 - `--budget` covers everything in the directory, including unfinished files. A model that does not fit is still built and submitted, but not kept.
 - Models built here are never removed, because yours may be the only copy. To free space, stop the command and delete a model's folder.
 - Do not run pf 0.3.7 or older on the same directory: it ignores the lock that keeps two commands from using it at once.
+
+`pf seed --budget 200G --build` does both jobs in one command: it downloads what the plan names, and between two plan checks it builds queued models, one at a time, and keeps them while there is room. It needs your Pirate Face key and submits under your account.
+
+- Kept models take at most a quarter of `--budget`. Models that fit in what is left come first. When none is queued, or there is no room, it builds and submits bigger ones without keeping them: their files are never written to disk.
+- Nothing that was downloaded is deleted to make room for a build. New downloads leave the rest of the share free, until no model was kept for two hours.
+- A build is never interrupted for a plan check, so new downloads wait until it is finished. Seeding goes on. `--max-size GiB` limits how big a model it takes (default: the server's 500 GiB cap, 0 for any size).
+- Without `--build` nothing is built, and models built earlier stay and are seeded.
+- The startup line names the worker. `pf work --drain --name NAME` stops its builds and leaves the seeding running.
 
 ## Live Smart Seeding statistics
 

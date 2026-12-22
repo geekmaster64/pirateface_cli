@@ -24,7 +24,7 @@ class Decision:
     skipped: list = field(default_factory=list)  # (repo_id, path or None, reason) files not fetched this cycle
 
 
-def decide(plan, held, budget_bytes, fleet_dir, protected=()):
+def decide(plan, held, budget_bytes, fleet_dir, protected=(), reserve=0):
     """The fetch jobs and evictions this plan needs, in plan order (the plan's priority order).
 
         `held` is the manifest's entries with files that are gone already pruned. Bytes occupied by held
@@ -32,11 +32,13 @@ def decide(plan, held, budget_bytes, fleet_dir, protected=()):
         is fetched only while the total stays within budget_bytes, evicting named held files first when the
         space is not there. A file too big for the budget is skipped without evicting anything for it. The plan's evict array is
     the set of eligible candidates, not a resolved drop list: only the least-priority candidates needed
-    to free the space are dropped, most-wanted held files never. `protected` infohashes are never evicted."""
+    to free the space are dropped, most-wanted held files never. `protected` infohashes are never evicted.
+    `reserve` bytes stay free for models built here: a download that would use them is dropped from the decision,
+    together with its evictions, so a reserve can never cause an eviction."""
     decision = Decision()
     # Partials are on disk but unusable: the plan must still ask the worker to fetch them.
     held_keys = {(entry.infohash, entry.path) for entry in held if not entry.partial}
-    occupied = store.occupied_bytes(fleet_dir, held)
+    occupied = used = store.occupied_bytes(fleet_dir, held)  # used: without the downloads that the reserve drops
     evict_pool = [entry for entry in store.evictable(held, plan.evict) if entry.infohash not in protected]
     # The plan's evict list is a set of candidates, not a drop list: order it least priority first
     # (superseded files the plan no longer lists, then the last-ranked models), so the minimum needed
@@ -91,8 +93,13 @@ def decide(plan, held, budget_bytes, fleet_dir, protected=()):
             if evicting or mine:
                 spoken_for = {id(entry) for entry in evicting} | {id(entry) for entry in mine}
                 evict_pool = [entry for entry in evict_pool if id(entry) not in spoken_for]
+            growth = room + need - occupied
+            occupied += growth
+            if used + growth > min(budget_bytes, max(budget_bytes - reserve, used)):
+                decision.skipped.append((model.repo_id, file.path, "the space left is held for models built here"))
+                continue
             decision.evictions.extend(evicting)
-            occupied = room + need
+            used += growth
             fitting.append(file)
         if fitting:
             decision.jobs.append(FetchJob(model, tuple(fitting)))
