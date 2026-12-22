@@ -73,7 +73,7 @@ pf status                  # local hook settings, site reachability, cache usage
 
 After the first successful `pf download` or magnet seed on a machine, one line asks for a star. Set `PF_NO_STAR_HINT=1` or `PF_QUIET=1` to suppress it.
 
-`pf work` streams queued models from Hugging Face into memory and builds their torrents without saving model bytes to disk. By default it processes one file at a time, saving completed pieces and the unfinished file's SHA-256 state every few seconds. Without the native hasher it saves progress at file boundaries.
+`pf work` streams queued models from Hugging Face into memory and builds their torrents without saving model bytes to disk. By default it processes one file at a time, saving completed pieces and the unfinished file's SHA-256 state every few seconds. Without the native hasher it saves progress at file boundaries. A job whose file list would make a `.torrent` over the 3 MB upload limit is given back before any file is hashed.
 
 Run `pf work --drain --name box-1` in another terminal to stop a local worker after its current job. Omit `--name` for the unnamed worker. Both commands must share the checkpoint directory. A claim already in flight can finish, and the worker retries a saved lease before exiting. An idle worker exits without asking for another job. A restart ignores earlier drain requests. Use Ctrl-C to interrupt immediately.
 

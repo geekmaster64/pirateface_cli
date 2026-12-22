@@ -51,6 +51,14 @@ class Folder(unittest.TestCase):
         path.write_bytes(byte * size)
         return path
 
+    def listed(self):
+        """The files a build of this folder packs, as path/size mappings."""
+        return [
+            {"path": path.relative_to(self.root).as_posix(), "size": path.stat().st_size}
+            for path in self.root.rglob("*")
+            if path.is_file() and path.relative_to(self.root).parts[0] != ".pad"
+        ]
+
     def test_libtorrent_loads_what_a_folder_builds(self):
         """The only opinion that matters: a peer's client must accept the torrent and see the same files."""
         self.write("UD-Q8_K_XL/part-00001.gguf", 5000)
@@ -73,6 +81,21 @@ class Folder(unittest.TestCase):
         second = hybrid.build(self.root, TRACKERS)
         self.assertEqual(first[0], second[0])
         self.assertEqual(first[1:], second[1:])
+
+    def test_encoded_size_is_the_built_torrent_for_several_shapes(self):
+        """The length is known before hashing. It has to equal the torrent, or a job that fits is refused."""
+        self.write("UD-Q8_K_XL/part-00001.gguf", 5000)
+        self.write("README.md", 120)
+        self.write("empty", 0)
+        self.write("wide.gguf", (1 << 18) + 50)
+        data, _v1, _v2 = hybrid.build(self.root, TRACKERS)
+        self.assertEqual(hybrid.encoded_size(self.root.name, self.listed(), TRACKERS), len(data))
+
+    def test_encoded_size_of_one_file_is_the_built_torrent(self):
+        """A single file has no pad files, so its piece count is the other shape the length has to get right."""
+        self.write("model.gguf", (1 << 18) * 2)
+        data, _v1, _v2 = hybrid.build(self.root, TRACKERS)
+        self.assertEqual(hybrid.encoded_size(self.root.name, self.listed(), TRACKERS), len(data))
 
     def test_a_file_that_does_not_fill_a_piece_gets_zero_padding(self):
         """BEP 47: every file but the last starts on a piece boundary, or its pieces mangle its neighbour's."""
