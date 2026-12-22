@@ -19,10 +19,11 @@ import libtorrent as lt
 
 from pirateface.client import alerts
 from pirateface.client.files import _file_index
+from pirateface.fleet import download as fleet_download
 from pirateface.fleet import plan, resume, runner
 from pirateface.fleet.plan import PlanFile, PlanModel
 from pirateface.fleet.resume import prune_resume, save_resume
-from pirateface.fleet.store import RESUME_DIR, HeldFile, Store
+from pirateface.fleet.store import RESUME_DIR, HeldFile, Store, unrecorded
 
 PIECE = 256 * 1024
 
@@ -181,11 +182,12 @@ class ResumeHeldTests(unittest.TestCase):
         self.assertNotIn(lt.torrent_status.checking_files, self._restart())
 
     @unittest.skipUnless(os.name == "posix", "SIGTERM ends the process on Windows")
-    def test_sigterm_saves_and_exits_clean(self):
-        before = signal.getsignal(signal.SIGTERM)
-        self.assertEqual(self._run(stop=signal.SIGTERM).code, 0)
-        self.assertTrue(self.saved.is_file())
-        self.assertEqual(signal.getsignal(signal.SIGTERM), before)
+    def test_sigterm_saves_and_then_ends_the_process(self):
+        ended = []
+        handler = signal.signal(signal.SIGTERM, lambda *_: ended.append(self.saved.is_file()))
+        self.addCleanup(signal.signal, signal.SIGTERM, handler)
+        self._run(stop=signal.SIGTERM)
+        self.assertEqual(ended, [True])  # the signal is passed on, once the data is saved
 
     def test_a_failed_first_plan_still_saves(self):
         self.assertIn("down", self._run(first_plan=plan.Unavailable("down")).code)
@@ -258,16 +260,13 @@ class ResumeHeldTests(unittest.TestCase):
 
     def test_a_fetched_file_is_saved_but_a_refetch_of_a_deleted_one_is_not(self):
         self._check()
-        seed = self._session()
-        atp = lt.add_torrent_params()
-        atp.ti, atp.save_path = lt.torrent_info(self.data), str(Path(self.tmp.name) / "src")
-        seed.add_torrent(atp)
-        self._fetch("config.json", 2, seed)
+        seed = self._seed_session()
+        self._fetch({"config.json": 2}, seed)
         self.assertEqual(save_resume(self.fleet, self.held, self.handles), 1)
         self.saved.unlink()
         # libtorrent still counts these pieces as present, so this fetch ends without writing the file again
         self.target.unlink()
-        self._fetch("x.bin", len(self.payload), seed)
+        self._fetch({"x.bin": len(self.payload)}, seed)
         self.assertEqual(save_resume(self.fleet, Store(self.fleet, self.held.entries), self.handles), 0)
 
     def test_damaged_resume_data_is_checked(self):
@@ -310,6 +309,50 @@ class ResumeHeldTests(unittest.TestCase):
         self.held.entries = []
         prune_resume(self.fleet, self.held)
         self.assertEqual(list(self.saved.parent.iterdir()), [])
+
+    def test_the_users_own_files_in_the_resume_folder_stay(self):
+        folder = self.fleet / RESUME_DIR
+        (folder / f"{'b' * 40}.resume").mkdir(parents=True)
+        mine = [folder / "cv.pdf", folder / f"{'b' * 41}.resume", folder / "old" / f"{'b' * 40}.resume"]
+        for path in mine:
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(b"x")
+        prune_resume(self.fleet, self.held)
+        self.assertEqual(unrecorded(self.fleet, self.held.entries), sorted(mine))
+
+    def test_a_file_changed_after_a_failed_fetch_is_not_trusted(self):
+        self._fail_change_and_fetch_again(mock.patch.object(alerts, "flush_to_disk", side_effect=TimeoutError))
+
+    def test_a_file_changed_after_a_stalled_fetch_is_not_trusted(self):
+        def stall(*args, **kwargs):
+            download(*args, **kwargs)
+            raise TimeoutError("stalled")
+
+        download = fleet_download._wait_download
+        self._fail_change_and_fetch_again(mock.patch.object(fleet_download, "_wait_download", stall))
+
+    def test_restored_params_keep_the_new_trackers_and_refuse_another_torrent(self):
+        self._save()
+        atp = lt.add_torrent_params()
+        atp.ti, atp.save_path, atp.trackers = lt.torrent_info(self.data), "", ["http://new.invalid/announce"]
+        self.assertEqual(resume.attach_resume(atp, self.fleet, self.ih).trackers, atp.trackers)
+        other = lt.add_torrent_params()
+        other.ti = lt.torrent_info(_make_torrent(Path(self.tmp.name) / "other", self.payload[::-1])[0])
+        files = self.saved.read_bytes().partition(b"\n")[0]
+        self.saved.write_bytes(files + b"\n" + lt.bencode(lt.write_resume_data(other)))
+        self.assertIsNone(resume.attach_resume(atp, self.fleet, self.ih))
+
+    def _fail_change_and_fetch_again(self, failure):
+        """The first fetch fails after its bytes arrive, and the file changes before the next one."""
+        self._check()
+        other, seed = self.target.with_name("config.json"), self._seed_session()
+        with failure:
+            self._fetch({"config.json": 2}, seed)
+        self._wait_for(lambda: other.exists() and other.read_bytes() == b"{}")
+        other.write_bytes(b"[]")
+        os.utime(other, ns=(0, 0))
+        self._fetch({"config.json": 2}, seed)
+        self.assertEqual(save_resume(self.fleet, self.held, self.handles), 0)
 
     def _wait_for(self, condition):
         end = time.monotonic() + 30
@@ -396,14 +439,22 @@ class ResumeHeldTests(unittest.TestCase):
         self.handles = handles
         return contextlib.nullcontext()
 
-    def _fetch(self, path, size, seed):
-        file = PlanFile(path=path, file_root="", size_bytes=size, seeders=1, leechers=0)
-        job = SimpleNamespace(model=PlanModel("org/Name", self.ih, "test", (file,)), files=(file,))
+    def _seed_session(self, folder=None):
+        """A session that seeds what folder holds of the torrent."""
+        seed, atp = self._session(), lt.add_torrent_params()
+        atp.ti, atp.save_path = lt.torrent_info(self.data), str(folder or Path(self.tmp.name) / "src")
+        seed.add_torrent(atp)
+        return seed
+
+    def _fetch(self, sizes, seed):
+        files = tuple(PlanFile(path, "", size, 1, 0) for path, size in sizes.items())
+        job = SimpleNamespace(model=PlanModel("org/Name", self.ih, "test", files), files=files)
         done = threading.Event()
 
         def connect():
             while not done.wait(0.2):
-                self.handles[self.ih].connect_peer(("127.0.0.1", seed.listen_port()))
+                if handle := self.handles.get(self.ih):
+                    handle.connect_peer(("127.0.0.1", seed.listen_port()))
 
         thread = threading.Thread(target=connect, daemon=True)
         thread.start()

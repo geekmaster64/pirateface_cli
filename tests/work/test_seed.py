@@ -89,7 +89,7 @@ class SeedWhatIsBuilt(unittest.TestCase):
         args.seed, args.budget, args.dir = seed, budget, str(self.fleet)
         return runner.run(args, trackers_of=lambda key: ["https://t.invalid/a"])
 
-    def smart_seed(self, *plans, budget=100 * MIB, build=True, max_size=None, ends=KeyboardInterrupt):
+    def smart_seed(self, *plans, budget=100 * MIB, build=True, max_size=None):
         """pf smart-seed through these plans, one turn of building after each, then Ctrl-C."""
         self.repo = "org/model"
         args = SimpleNamespace(budget=budget, dir=str(self.fleet), build=build, max_down=None, max_up=None)
@@ -99,7 +99,7 @@ class SeedWhatIsBuilt(unittest.TestCase):
         with (
             patch.object(smart_plan, "fetch", side_effect=[plans[0], *plans, KeyboardInterrupt]) as fetch,
             patch.object(fleet, "POLL_SECONDS", 0.0001),
-            self.assertRaises(ends),
+            self.assertRaises(KeyboardInterrupt),
         ):
             fleet.run(args)
         self.assertEqual({call.args[0] for call in fetch.call_args_list}, {budget})
@@ -301,6 +301,7 @@ class SeedWhatIsBuilt(unittest.TestCase):
     @unittest.skipUnless(os.name == "posix", "SIGTERM ends the process on Windows")
     def test_sigterm_during_a_build_gives_the_lease_back_before_the_save(self):
         saves = []
+        self.addCleanup(signal.signal, signal.SIGTERM, signal.signal(signal.SIGTERM, lambda *_: saves.append("ended")))
 
         def open_file(*_args):
             os.kill(os.getpid(), signal.SIGTERM)
@@ -311,8 +312,8 @@ class SeedWhatIsBuilt(unittest.TestCase):
             saves.append("done")
 
         with patch.object(source, "_open", open_file), patch.object(fleet, "save_resume", save):
-            self.smart_seed(Plan(MIB, 0, (), ()), ends=SystemExit)
-        self.assertEqual(saves, [True, "done"])
+            self.smart_seed(Plan(MIB, 0, (), ()))
+        self.assertEqual(saves, [True, "done", "ended"])
 
     def test_build_needs_a_key(self):
         with patch.object(fleet, "read_key", return_value=None), self.assertRaisesRegex(SystemExit, "--build needs"):

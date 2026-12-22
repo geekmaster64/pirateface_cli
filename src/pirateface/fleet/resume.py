@@ -10,7 +10,7 @@ import libtorrent as lt
 
 from pirateface._internal.atomic import write_bytes
 from pirateface.client import alerts
-from pirateface.fleet.store import RESUME_DIR, torrent_dir
+from pirateface.fleet.store import RESUME_DIR, is_resume_data, torrent_dir
 
 _COMPLETE = (lt.torrent_status.seeding, lt.torrent_status.finished)
 _MIN_CAP = 8 * 1024 * 1024
@@ -23,8 +23,9 @@ def expect(fleet_dir, infohash, ti):
 
 
 def expect_fetched(fleet_dir, infohash, ti):
-    """After a fetch, record the files it created. A file that was there before keeps its old record: if it differs
-    now, the fetch may have completed it or something else changed it, so the next start checks the torrent."""
+    """After a fetch, whole or not, record the files it created. A file that was there before keeps its old record:
+    if it differs now, the fetch may have completed it or something else changed it, so the next start checks the
+    torrent."""
     old = _expected.get((fleet_dir, infohash))
     if old is not None:
         now = _snapshot(fleet_dir, infohash, ti)
@@ -90,7 +91,7 @@ def prune_resume(fleet_dir, held):
     """Delete resume files of torrents no longer held, and temp files a killed save left."""
     keep = {_path(fleet_dir, entry.infohash) for entry in held.entries}
     for path in (fleet_dir / RESUME_DIR).glob("*"):
-        if path not in keep:
+        if path not in keep and is_resume_data(fleet_dir, path):
             path.unlink(missing_ok=True)
 
 

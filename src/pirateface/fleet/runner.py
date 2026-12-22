@@ -5,6 +5,7 @@ keeps every file it holds and deletes nothing when a fetch fails."""
 
 import contextlib
 import dataclasses
+import os
 import random
 import re
 import signal
@@ -129,16 +130,14 @@ def _saving_resume_data(fleet_dir, held, handles):
     before = signal.signal(signal.SIGTERM, stop)
     try:
         yield
-    except KeyboardInterrupt:
-        if stopping:
-            raise SystemExit(0) from None
-        raise
     finally:
         stopping.append(None)
         try:
             save_resume(fleet_dir, held, handles)
         finally:
             signal.signal(signal.SIGTERM, before)
+            if any(stopping):  # end as a stopped process does: a normal exit waits for downloads that may be stuck
+                os.kill(os.getpid(), signal.SIGTERM)
 
 
 def _seed(args, fleet_dir, held, handles, stats, node, name, builder):

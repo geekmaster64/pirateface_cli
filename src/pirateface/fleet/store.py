@@ -22,7 +22,7 @@ STAGE = (
     ".building"  # pf work --seed keeps each worker's unfinished files in files/ here, with the .torrent once submitted
 )
 LOCK_SLOTS = 64  # Windows has no shared lock: a sharing process takes one of these bytes, an exclusive one takes all
-RESUME_DIR = "resume"  # saved libtorrent resume data; not a torrent folder and not an unrecorded leftover
+RESUME_DIR = "resume"  # saved libtorrent resume data. The user may have a folder of that name: see is_resume_data
 
 
 class StoreError(Exception):
@@ -179,7 +179,16 @@ def file_path(fleet_dir, entry):
 
 
 _LIBTORRENT_PART_FILE = re.compile(r"\.[0-9a-f]{40,64}\.parts")
-_MANIFEST_TEMP = re.compile(r"\.[0-9a-f]{32}\.part")  # write_bytes' temp file for the manifest
+_MANIFEST_TEMP = re.compile(r"\.[0-9a-f]{32}\.part")  # write_bytes' temp file, here for the manifest
+
+
+_RESUME_FILE = re.compile(r"([0-9a-f]{40}|[0-9a-f]{64})\.resume|" + _MANIFEST_TEMP.pattern)
+
+
+def is_resume_data(fleet_dir, path):
+    """True for a resume file or its temp file. Anything else in that folder is the user's."""
+    ours = path.parent == Path(fleet_dir) / RESUME_DIR and _RESUME_FILE.fullmatch(path.name)
+    return bool(ours) and path.is_file() and not path.is_symlink()
 
 
 def _files_not_held(fleet_dir, entries):
@@ -194,8 +203,8 @@ def _files_not_held(fleet_dir, entries):
     for path in root.rglob("*"):
         if path.is_symlink() or not path.is_file():
             continue
-        if path.relative_to(root).parts[0] == RESUME_DIR:
-            continue  # resume data is this command's, not a leftover a startup cleanup may delete
+        if is_resume_data(root, path):
+            continue
         if path.parent == root and (
             path.name in (MANIFEST, NODE_FILE, LOCK_FILE) or _MANIFEST_TEMP.fullmatch(path.name)
         ):
