@@ -85,57 +85,59 @@ class _RateSnapshot:
                 raw_progress = handle.file_progress(lt.torrent_handle.piece_granularity)
                 up_total = int(status.upload_rate)
                 down_total = int(status.download_rate)
-            except Exception:  # noqa: S112 - a beat must never fail the node
-                continue
-            held = []
-            seen_paths = set()
-            for entry in held_by_hash.get(infohash, []):
-                if entry.path in seen_paths:
+                held = []
+                seen_paths = set()
+                for entry in held_by_hash.get(infohash, []):
+                    if entry.path in seen_paths:
+                        continue
+                    seen_paths.add(entry.path)
+                    index = _file_index(torrent, entry.path)
+                    if index is not None:
+                        held.append((entry, index))
+                held_paths = {entry.path for entry, _i in held}
+                plan_files = []
+                for plan_file in plan_by_hash.get(infohash, []):
+                    if plan_file.path in held_paths:
+                        continue  # held files win the dedup: a held file is already listed
+                    index = _file_index(torrent, plan_file.path)
+                    if index is not None:
+                        plan_files.append((plan_file, index))
+                if not held and not plan_files:
                     continue
-                seen_paths.add(entry.path)
-                index = _file_index(torrent, entry.path)
-                if index is not None:
-                    held.append((entry, index))
-            held_paths = {entry.path for entry, _i in held}
-            plan_files = []
-            for plan_file in plan_by_hash.get(infohash, []):
-                if plan_file.path in held_paths:
-                    continue  # held files win the dedup: a held file is already listed
-                index = _file_index(torrent, plan_file.path)
-                if index is not None:
-                    plan_files.append((plan_file, index))
-            if not held and not plan_files:
+                total_download += down_total
+                listed = [(entry.path, index) for entry, index in held] + [(pf.path, i) for pf, i in plan_files]
+                base_up, extra_up = divmod(up_total, len(listed))
+                up_by_path = {}
+                per_file_progress = {}
+                incomplete = []
+                for path, i in listed:
+                    size = torrent_files.file_size(i)
+                    p = 1.0 if size == 0 else min(1.0, max(0.0, raw_progress[i] / size))
+                    per_file_progress[path] = p
+                    if p < 1.0:
+                        incomplete.append(path)
+                base_down, extra_down = divmod(down_total, len(incomplete)) if incomplete else (0, 0)
+                down_by_path = {}
+                for j, path in enumerate(incomplete):
+                    down_by_path[path] = base_down + (1 if j < extra_down else 0)
+                for k, (path, _i) in enumerate(listed):
+                    up_by_path[path] = base_up + (1 if k < extra_up else 0)
+                for entry, _i in held:
+                    key = (infohash, entry.path)
+                    rates[key] = (up_by_path[entry.path], down_by_path.get(entry.path, 0))
+                    # a held file the plan does not name is complete and still reports 1.0
+                    live_progress[key] = (
+                        per_file_progress[entry.path] if entry.path in plan_paths.get(infohash, set()) else 1.0
+                    )
+                for plan_file, _i in plan_files:
+                    key = (infohash, plan_file.path)
+                    rates[key] = (up_by_path[plan_file.path], down_by_path.get(plan_file.path, 0))
+                    live_progress[key] = per_file_progress[plan_file.path]
+                    pending.append(
+                        SimpleNamespace(path=plan_file.path, file_root=plan_file.file_root, infohash=infohash)
+                    )
+            except Exception:  # noqa: S112 - one unreadable handle is absent; the beat still posts
                 continue
-            total_download += down_total
-            listed = [(entry.path, index) for entry, index in held] + [(pf.path, i) for pf, i in plan_files]
-            base_up, extra_up = divmod(up_total, len(listed))
-            up_by_path = {}
-            per_file_progress = {}
-            incomplete = []
-            for path, i in listed:
-                size = torrent_files.file_size(i)
-                p = 1.0 if size == 0 else min(1.0, max(0.0, raw_progress[i] / size))
-                per_file_progress[path] = p
-                if p < 1.0:
-                    incomplete.append(path)
-            base_down, extra_down = divmod(down_total, len(incomplete)) if incomplete else (0, 0)
-            down_by_path = {}
-            for j, path in enumerate(incomplete):
-                down_by_path[path] = base_down + (1 if j < extra_down else 0)
-            for k, (path, _i) in enumerate(listed):
-                up_by_path[path] = base_up + (1 if k < extra_up else 0)
-            for entry, _i in held:
-                key = (infohash, entry.path)
-                rates[key] = (up_by_path[entry.path], down_by_path.get(entry.path, 0))
-                # a held file the plan does not name is complete and still reports 1.0
-                live_progress[key] = (
-                    per_file_progress[entry.path] if entry.path in plan_paths.get(infohash, set()) else 1.0
-                )
-            for plan_file, _i in plan_files:
-                key = (infohash, plan_file.path)
-                rates[key] = (up_by_path[plan_file.path], down_by_path.get(plan_file.path, 0))
-                live_progress[key] = per_file_progress[plan_file.path]
-                pending.append(SimpleNamespace(path=plan_file.path, file_root=plan_file.file_root, infohash=infohash))
         return rates, live_progress, total_download, pending
 
 
