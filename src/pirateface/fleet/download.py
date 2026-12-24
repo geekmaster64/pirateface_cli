@@ -33,7 +33,8 @@ WAITS = "waits"  # what a fetch yields while another torrent learns its hashes: 
 
 class FetchError(Exception):
     """One model's files could not be fetched this cycle: a bad infohash, no peer sent the file list in
-    time, a torrent errored, or the swarm stalled. Nothing held is deleted; the plan is asked again."""
+    time, a torrent errored, or the swarm stalled. Nothing held is deleted; the plan is asked again.
+    `rejected` is set when libtorrent refused the torrent: the same bytes fail again, so this run skips it."""
 
 
 class Unusable(Exception):
@@ -211,7 +212,11 @@ def _stall_error(model, fleet_dir, h, ti, pairs, cause):
     sizes = ti.files()
     folder = store.torrent_dir(fleet_dir, model.infohash) / ti.name()
     states = [(file, progress[i], progress[i] >= sizes.file_size(i)) for file, i in pairs]
-    return _incomplete(f"{model.repo_id}: {cause}", folder, states, h.status().state in _CHECKING)
+    error = _incomplete(f"{model.repo_id}: {cause}", folder, states, h.status().state in _CHECKING)
+    # "torrent error:" is libtorrent's errc, including "v1 and v2 hashes do not describe the same data".
+    # A stall is a timeout and can clear; this cannot, until the .torrent changes.
+    error.rejected = str(cause).startswith("torrent error:")
+    return error
 
 
 def _incomplete(cause, folder, states, checking):
@@ -227,6 +232,7 @@ def _incomplete(cause, folder, states, checking):
     error.torrent_name = folder.name
     error.placed = placed
     error.partials = tuple(partials)
+    error.rejected = False
     return error
 
 
