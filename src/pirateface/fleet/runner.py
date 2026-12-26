@@ -403,6 +403,7 @@ def _finish_first(current, held):
 def _loop(args, fleet_dir, held, current, client, live, plan_box, stats, node, name, builder):
     backoff = BACKOFF_START
     wait = builder.wait if builder else time.sleep
+    rejected = set()  # infohashes libtorrent refused: later plans skip them, stalls are tried again
     fetched = True  # the first plan was fetched before the loop
     while True:
         try:
@@ -415,6 +416,7 @@ def _loop(args, fleet_dir, held, current, client, live, plan_box, stats, node, n
                 client,
                 stats,
                 builder.reserve() if builder else 0,
+                rejected=rejected,
                 refresh_held=fetched,
             )
             fetched = False
@@ -455,10 +457,13 @@ def _loop(args, fleet_dir, held, current, client, live, plan_box, stats, node, n
         wait(delay)
 
 
-def _apply(budget_bytes, current, fleet_dir, held, client, stats=None, reserve=0, refresh_held=True):
+def _apply(budget_bytes, current, fleet_dir, held, client, stats=None, reserve=0, rejected=None, refresh_held=True):
     """One plan applied: prune entries whose files are gone, evict only what frees space for named
-    higher-priority files, fetch the missing files, and record what was placed. refresh_held is False on a retry
-    after a failed plan fetch, so a held magnet torrent is not asked for at the site again before a plan arrives."""
+    higher-priority files, fetch the missing files, and record what was placed. `rejected` infohashes are not
+    fetched again: libtorrent already refused that torrent. refresh_held is False on a retry after a failed plan
+    fetch, so a held magnet torrent is not asked for at the site again before a plan arrives."""
+    if rejected is None:
+        rejected = set()
     held.entries = [entry for entry in held.entries if on_disk(fleet_dir, entry)]
     if isinstance(client, Session):
         client.keep_seeding(held, refresh_held)
@@ -472,7 +477,9 @@ def _apply(budget_bytes, current, fleet_dir, held, client, stats=None, reserve=0
     built = built_here(fleet_dir, held.entries)
     incomplete = _incomplete(held, client.handles)
     parked = _STALLS.parked(time.time())
-    decision = apply.decide(current, held.entries, budget_bytes, fleet_dir, built, reserve, incomplete, parked)
+    decision = apply.decide(
+        current, held.entries, budget_bytes, fleet_dir, built, reserve, incomplete, parked, rejected
+    )
     if stats:
         stats.begin_plan(len(decision.skipped))
     for entry in decision.evictions:
@@ -480,7 +487,7 @@ def _apply(budget_bytes, current, fleet_dir, held, client, stats=None, reserve=0
     prune_resume(fleet_dir, held)
     if stats and decision.jobs:
         stats.phase("fetching")
-    _count_stalls(_fetch_all(decision.jobs, held, client, stats))
+    _count_stalls(_fetch_all(decision.jobs, held, client, stats, rejected))
     _say_full(budget_bytes, fleet_dir, held, len(decision.skipped), reserve)
     held.save()
 
@@ -767,12 +774,15 @@ def _record_fetched(held, model, name, placed, partials, started=()):
         )
 
 
-def _fetch_all(jobs, held, client, stats=None):
+def _fetch_all(jobs, held, client, stats=None, rejected=None):
     """Download the jobs' files, client.downloads models at once, started in plan order. Everything runs on this
     thread, one step of each download after the other, so only this thread changes the manifest. A model that is slow
     beside others stops and goes on after them, alone and from what it has: only then is it known whether its peers
-    are slow or the connection was shared. Returns [(model, whether any of its attempts got anywhere)],
-    one for each torrent."""
+    are slow or the connection was shared. `rejected` infohashes are not started: libtorrent already refused that
+    torrent, and the same bytes fail again. A refusal is not a stall, so it is not parked. Returns
+    [(model, whether any of its attempts got anywhere)], one for each torrent that was tried."""
+    if rejected is None:
+        rejected = set()
     outcomes = {}  # infohash -> (model, whether any of its attempts in this pass got anywhere)
     waiting, running, alone = list(jobs), {}, []  # running: infohash -> (job, its _fetch)
     in_line = set()  # the infohashes of those that wait for another torrent's hashes; they take none of the places
@@ -792,7 +802,10 @@ def _fetch_all(jobs, held, client, stats=None):
                     state = next(fetch)
                 except StopIteration as end:
                     state = _DONE
-                    outcomes[infohash] = job.model, end.value or outcomes.get(infohash, (None, False))[1]
+                    # A torrent error is remembered on `rejected` and is not a stall: parking is for a swarm that
+                    # may answer later. Leaving it out of outcomes keeps the park count unchanged.
+                    if infohash not in rejected:
+                        outcomes[infohash] = job.model, end.value or outcomes.get(infohash, (None, False))[1]
                 if state is _DONE:
                     del running[infohash]
                     held.save()  # a fetch can take hours: a restart must not lose what earlier ones placed
@@ -808,10 +821,13 @@ def _fetch_all(jobs, held, client, stats=None):
                     ui.say(f"[pirateface] smart-seed: {repo_id} is slow; it goes on after the others")
                     break  # the others may be fast enough without it
             for job in list(waiting):
+                if job.model.infohash in rejected:
+                    waiting.remove(job)
+                    continue
                 # Two jobs on one torrent take turns: each selects its own files on the one handle.
                 free = not running if job in alone else active() < client.downloads
                 if free and job.model.infohash not in running:
-                    running[job.model.infohash] = job, _fetch(job, held, client, active, stats)
+                    running[job.model.infohash] = job, _fetch(job, held, client, active, stats, rejected)
                     waiting.remove(job)
                     started = True
             held.queued = [*(job for job, _ in running.values()), *waiting]  # what the heartbeat reports as on its way
@@ -824,7 +840,7 @@ def _fetch_all(jobs, held, client, stats=None):
     return list(outcomes.values())
 
 
-def _fetch(job, held, client, sharing, stats=None):
+def _fetch(job, held, client, sharing, stats=None, rejected=None):
     """Download one model's missing files, then record them; a generator that yields while it waits. A model whose
     bytes did not arrive keeps whatever files did: libtorrent re-checks them on the next attempt instead of starting
     over. Placed files are recorded complete; files with partial bytes on disk are recorded as partials so the disk
@@ -852,7 +868,12 @@ def _fetch(job, held, client, sharing, stats=None):
         if stats:
             stats.failed(e)
         prefix = "" if isinstance(e, FetchError) else f"{model.repo_id}: "
-        ui.say(f"[pirateface] smart-seed: {ui.printable(f'{prefix}{e}')}; its held files are kept, asking again later")
+        if rejected is not None and getattr(e, "rejected", False):
+            rejected.add(model.infohash)
+            again = "and it will not be tried again this run"
+        else:
+            again = "asking again later"
+        ui.say(f"[pirateface] smart-seed: {ui.printable(f'{prefix}{e}')}; its held files are kept, {again}")
         name = getattr(e, "torrent_name", None)
         placed = getattr(e, "placed", ())
         partials = getattr(e, "partials", ())

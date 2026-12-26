@@ -194,7 +194,7 @@ class _Packing:
             self.evict_pool = spare + self.evict_pool
 
 
-def decide(plan, held, budget_bytes, fleet_dir, protected=(), reserve=0, incomplete=(), parked=None):
+def decide(plan, held, budget_bytes, fleet_dir, protected=(), reserve=0, incomplete=(), parked=None, rejected=None):
     """The fetch jobs and evictions this plan needs, in plan order (the plan's priority order).
 
         `held` is the manifest's entries with files that are gone already pruned. Bytes occupied by held
@@ -209,15 +209,21 @@ def decide(plan, held, budget_bytes, fleet_dir, protected=(), reserve=0, incompl
     together with its evictions, so a reserve can never cause an eviction.
     `parked` (infohash -> until, from Stalls.parked) names models whose recent fetches downloaded nothing: their
     missing files are neither fetched nor counted against the budget this cycle. What is held of them is kept or
-    evicted by the same rules as any other file."""
+    evicted by the same rules as any other file.
+    `rejected` infohashes libtorrent refused this run. A stall is not one of them: it stays in the plan until
+    parking sets it aside. A rejected model's missing files take none of the budget. What is held of it follows
+    the same rules as any other file."""
     decision = Decision()
     parked = parked or {}
+    rejected = set() if rejected is None else rejected
     # Partials are on disk but unusable: the plan must still ask the worker to fetch them.
     held_keys = {(entry.infohash, entry.path) for entry in held if not entry.partial}
     packing = _Packing(decision, plan, held, budget_bytes, fleet_dir, protected, reserve, incomplete)
     for rank, model in enumerate(plan.models):
         if model.infohash in parked:
             continue  # nothing fetched or reserved for it this cycle; runner said so when it parked the model
+        if model.infohash in rejected:
+            continue  # libtorrent refused it: the same bytes fail again, so it takes none of the budget
         fitting = []
         for file in model.files:
             if (model.infohash, file.path) not in held_keys and packing.add(rank, model, file):

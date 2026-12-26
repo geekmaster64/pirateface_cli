@@ -18,7 +18,7 @@ from pirateface import config, ui
 from pirateface._internal.atomic import write_bytes
 from pirateface.client import alerts
 from pirateface.client.files import files_in, real_files
-from pirateface.client.torrent.helpers import _wait_until
+from pirateface.client.torrent.helpers import _torrent_error, _wait_until
 from pirateface.client.torrent.session import _get_session, apply_torrent_flags
 
 MAGNET_RE = re.compile(r"magnet:\?", re.IGNORECASE)
@@ -140,7 +140,7 @@ def watch_download(
             st = h.status()
             if not finished:
                 if st.errc.value():
-                    raise RuntimeError(f"torrent error: {st.errc.message()}")
+                    raise _torrent_error(st.errc)
                 clock.check(st.total_payload_download, st.state in _CHECKING, sharing())
             bar.total, bar.n = total, done
             ui.set_status(

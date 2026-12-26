@@ -5,6 +5,7 @@ import time
 import libtorrent as lt
 
 from pirateface import ui
+from pirateface.client.torrent.helpers import _torrent_error
 from pirateface.client.torrent.state import _handles, _lock, _wanted
 
 
@@ -81,7 +82,7 @@ def _wait_for_download(h, i, size, stall_timeout):
     while h.file_progress(lt.torrent_handle.piece_granularity)[i] < size:
         st = h.status()
         if st.errc.value():
-            raise RuntimeError(f"torrent error: {st.errc.message()}")
+            raise _torrent_error(st.errc)
         if st.total_payload_download != last_received:
             last_received, last_change = st.total_payload_download, time.monotonic()
         elif time.monotonic() - last_change > stall_timeout:
