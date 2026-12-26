@@ -1,7 +1,7 @@
 import os
 import sys
 
-from pirateface.cli.arguments import _file_path, _swarm_rate
+from pirateface.cli.arguments import _file_path, _nonempty, _swarm_rate
 
 
 def _swarm_settings(config, args):
@@ -42,9 +42,10 @@ def register(sub):
         "the DHT only.",
     )
     d.add_argument("repo_id", help="a repo id, or a magnet:? URI or bare infohash (40-hex v1, 64-hex v2)")
-    d.add_argument("--revision")
+    d.add_argument("--revision", type=_nonempty)
     d.add_argument(
         "--local-dir",
+        type=_nonempty,
         help="download destination (default: Hugging Face cache for repo IDs; "
         "current directory for magnets and infohashes)",
     )
@@ -81,6 +82,7 @@ def register(sub):
     )
     d.add_argument(
         "--save-torrent",
+        type=_nonempty,
         metavar="PATH",
         help="also write the torrent's .torrent here (metainfo only, no trackers)",
     )

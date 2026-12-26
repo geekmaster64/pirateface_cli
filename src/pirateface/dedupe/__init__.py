@@ -90,6 +90,8 @@ def run(args):
 
 
 def register(subparsers):
+    from pirateface.cli.arguments import _nonempty
+
     p = subparsers.add_parser(
         "dedupe",
         help="find duplicate Hugging Face cache blobs (shared store vs old per-repo blobs)",
@@ -97,5 +99,7 @@ def register(subparsers):
         "and with --apply hardlinks them onto the shared blobs. Dry run by default.",
     )
     p.add_argument("--apply", action="store_true", help="hardlink duplicates onto the shared store (default: dry run)")
-    p.add_argument("--cache", help="Hugging Face cache root (default: $HF_HUB_CACHE or ~/.cache/huggingface/hub)")
+    p.add_argument(
+        "--cache", type=_nonempty, help="Hugging Face cache root (default: $HF_HUB_CACHE or ~/.cache/huggingface/hub)"
+    )
     return p

@@ -16,14 +16,16 @@ from pirateface.origin import collect, labels, lookup
 
 
 def register(subparsers):
+    from pirateface.cli.arguments import _nonempty
+
     p = subparsers.add_parser(
         "origin",
         help="report where local files came from (sha256, Level-1 origin)",
         description="Hashes each file (file or directory, recursive) to sha256 and reports where each file came from: "
         "HF, ModelScope, Ollama or lab. Default: the site's trust API. --index: fully offline, no network.",
     )
-    p.add_argument("paths", nargs="+", help="file(s) and folder(s) (folders searched recursively)")
-    p.add_argument("--index", metavar="PATH", help="offline: a trust-index.jsonl.gz (no network calls)")
+    p.add_argument("paths", type=_nonempty, nargs="+", help="file(s) and folder(s) (folders searched recursively)")
+    p.add_argument("--index", type=_nonempty, metavar="PATH", help="offline: a trust-index.jsonl.gz (no network calls)")
     p.add_argument("--json", action="store_true", help="print JSON instead of one line per file")
     p.add_argument("--all", action="store_true", help="include files under 1 MiB (default: skipped)")
     return p

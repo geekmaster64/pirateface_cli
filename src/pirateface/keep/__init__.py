@@ -15,6 +15,8 @@ from pirateface.keep import publish, record, resolve
 
 
 def register(subparsers):
+    from pirateface.cli.arguments import _nonempty
+
     p = subparsers.add_parser(
         "keep",
         help="publish or find a model's magnet on the DHT by its repo id",
@@ -31,7 +33,9 @@ def register(subparsers):
         "about 2 hours. Nothing is added to qBittorrent and nothing is downloaded. Keep the files seeded "
         "(e.g. `pf seed <magnet> FOLDER`), or the pointer leads nowhere.",
     )
-    pub.add_argument("target", help="a .torrent file, magnet:? URI or bare infohash (40-hex v1, 64-hex v2)")
+    pub.add_argument(
+        "target", type=_nonempty, help="a .torrent file, magnet:? URI or bare infohash (40-hex v1, 64-hex v2)"
+    )
     pub.add_argument("--repo", required=True, help="Hugging Face id, author/model")
     pub.add_argument("--note", help=f"a short public note, {record.MAX_NOTE} characters at most")
     pub.add_argument("--once", action="store_true", help="publish once and exit")
