@@ -147,6 +147,21 @@ def remove(handle, *options):
         _get_session().remove_torrent(handle.raw, *options)
 
 
+def add_metadata(handle, atp):
+    """Replace a torrent added from its magnet, which has no file list yet, with atp, which has its .torrent. Without
+    a file list nothing was downloaded or checked, so there is nothing to carry over. atp keeps its own flags:
+    default_dont_download counts only when a torrent is added, and the old torrent's flags() no longer show it.
+    Returns whether it was replaced: False when peers sent the file list while atp was in flight, so the handle is
+    left as it is."""
+    with handle.lock:
+        if handle.raw.status().has_metadata:
+            return False
+        handle.examine(atp)
+        _get_session().remove_torrent(handle.raw)
+        handle.open(atp)
+    return True
+
+
 def _add_again(handle, atp):
     """Replace the torrent in the session; what it had downloaded is in atp. Call with the handle's lock."""
     atp.flags = handle.raw.flags()
