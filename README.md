@@ -165,6 +165,10 @@ Schema 1 reports `upload_Bps` and `download_Bps` in payload bytes per second, `p
 
 `phase` shows what the planner is doing. Uploads can continue while it waits. `next_plan_at` is the scheduled wake time or `null` during processing. `budget_skips`, `failures` and `stalls` count skipped files, failed fetches and timed-out fetches for the current or most recent plan. Snapshots contain infohashes, so keep them private.
 
+## Run it as a service
+
+`pf smart-seed` and `pf work` keep running until stopped. User units in [`systemd/`](systemd/) start them at login, restart them after a crash, and, with `loginctl enable-linger`, keep them running across reboots without a login session. No root needed. See [`docs/systemd.md`](docs/systemd.md).
+
 ## When a torrent is behind the listing
 
 A `.torrent` can be older than the revision Pirate Face lists. `pf download` and `pf seed` compare the two and print a `stale` line naming the listed revision and the files that differ. It is a warning only: a downloaded file that doesn't match Hugging Face's fingerprint still comes from Hugging Face.
