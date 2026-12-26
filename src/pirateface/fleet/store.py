@@ -116,7 +116,8 @@ class Store:
             old = self.fleet_dir / entry.torrent_name / entry.path
             if new.exists() or not old.is_file():
                 continue
-            if not (old.resolve().is_relative_to(root) and new.resolve().is_relative_to(root)):
+            source = old.resolve()
+            if not (source.is_relative_to(root) and new.resolve().is_relative_to(root)) or _in_build(root, source):
                 continue
             new.parent.mkdir(parents=True, exist_ok=True)
             old.rename(new)
@@ -168,6 +169,12 @@ def torrent_file(fleet_dir, infohash):
 def built_here(fleet_dir, entries):
     """The infohashes among entries that pf work --seed built."""
     return {ih for ih in {entry.infohash for entry in entries} if torrent_file(fleet_dir, ih).is_file()}
+
+
+def _in_build(root, path):
+    """The build marker survives a lost manifest row. This model may be the only copy."""
+    key = path.relative_to(root).parts[0]
+    return re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", key) and torrent_file(root, key).is_file()
 
 
 def on_disk(fleet_dir, entry):
@@ -228,13 +235,14 @@ def unrecorded(fleet_dir, entries):
     layout the migration could not claim, and files a fetch wrote before the process stopped. They are
     never evicted, so only the operator can remove them. libtorrent's part file of a held torrent (the
     edge bytes of pieces shared with unselected files) is not listed: the held files' check needs it. Nor is the
-    .torrent of a held model built here."""
+    folder of a model built here, even if its manifest entry is missing."""
     held = {entry.infohash for entry in entries}
     root = Path(fleet_dir)
     return [
         path
         for path in _files_not_held(fleet_dir, entries)
-        if not (
+        if not _in_build(root, path)
+        and not (
             path.parent.parent == root
             and path.parent.name in held
             and (_LIBTORRENT_PART_FILE.fullmatch(path.name) or path.name == f"{path.parent.name}.torrent")
@@ -248,7 +256,10 @@ def remove_unrecorded(fleet_dir, paths):
     root = Path(fleet_dir).resolve()
     removed = freed = 0
     for path in paths:
-        if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(root):
+        if path.is_symlink() or not path.is_file():
+            continue
+        resolved = path.resolve()
+        if not resolved.is_relative_to(root) or _in_build(root, resolved):
             continue
         size = allocated_bytes(path)
         path.unlink()
