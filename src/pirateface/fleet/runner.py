@@ -83,8 +83,12 @@ class Session:
         hash_trees.watch(self.handles)
         _resume_held(self.fleet_dir, held, self.handles)
 
-    def keep_seeding(self, held):
-        """Before each plan is applied: nothing to do, no one else changes this session's torrents."""
+    def keep_seeding(self, held, refresh=True):
+        """Before each plan is applied: a held torrent still waiting for its file list gets its .torrent. refresh is
+        False on a retry after a failed plan fetch: the site has just failed, and a request per held torrent would
+        hold the retry for its timeout. No one else changes this session's torrents."""
+        if refresh:
+            _add_missing_torrents(self.fleet_dir, held, self.handles)
 
     def wait_checked(self, infohashes):
         """Wait until libtorrent has checked the files of these torrents, or cannot."""
@@ -366,14 +370,26 @@ def _finish_first(current, held):
 def _loop(args, fleet_dir, held, current, client, live, plan_box, stats, node, name, builder):
     backoff = BACKOFF_START
     wait = builder.wait if builder else time.sleep
+    fetched = True  # the first plan was fetched before the loop
     while True:
         try:
             plan_box["plan"] = current = _finish_first(current, held)  # the next beat sees what is in flight
-            _apply(args.budget, current, fleet_dir, held, client, stats, builder.reserve() if builder else 0)
+            _apply(
+                args.budget,
+                current,
+                fleet_dir,
+                held,
+                client,
+                stats,
+                builder.reserve() if builder else 0,
+                refresh_held=fetched,
+            )
+            fetched = False
             if stats:
                 stats.phase("refreshing")
             nxt = plan.fetch(args.budget, held.held_roots(), node, name)
         except plan.Unavailable as e:
+            fetched = False
             print(
                 f"[pirateface] smart-seed: {e}; what is held stays seeded. Asking again in {backoff} s.",
                 file=sys.stderr,
@@ -384,6 +400,7 @@ def _loop(args, fleet_dir, held, current, client, live, plan_box, stats, node, n
             backoff = min(backoff * 2, BACKOFF_CAP)
             continue
         except (OSError, RuntimeError) as e:
+            fetched = False
             # A local failure (disk, manifest): every held file is kept; ask again after a pause.
             print(
                 f"[pirateface] smart-seed: {e}; what is held stays seeded. Asking again in {backoff} s.",
@@ -395,6 +412,7 @@ def _loop(args, fleet_dir, held, current, client, live, plan_box, stats, node, n
             backoff = min(backoff * 2, BACKOFF_CAP)
             continue
         backoff = BACKOFF_START
+        fetched = True
         current = nxt
         plan_box["plan"] = nxt
         heartbeat.send(args.budget, held.entries, live, node, name)  # a beat after every rotation
@@ -404,11 +422,15 @@ def _loop(args, fleet_dir, held, current, client, live, plan_box, stats, node, n
         wait(delay)
 
 
-def _apply(budget_bytes, current, fleet_dir, held, client, stats=None, reserve=0):
+def _apply(budget_bytes, current, fleet_dir, held, client, stats=None, reserve=0, refresh_held=True):
     """One plan applied: prune entries whose files are gone, evict only what frees space for named
-    higher-priority files, fetch the missing files, and record what was placed."""
+    higher-priority files, fetch the missing files, and record what was placed. refresh_held is False on a retry
+    after a failed plan fetch, so a held magnet torrent is not asked for at the site again before a plan arrives."""
     held.entries = [entry for entry in held.entries if on_disk(fleet_dir, entry)]
-    client.keep_seeding(held)
+    if isinstance(client, Session):
+        client.keep_seeding(held, refresh_held)
+    else:
+        client.keep_seeding(held)
     unfinished = [entry for entry in held.entries if entry.full_bytes]
     missing = sum(max(entry.full_bytes - disk_bytes(fleet_dir, entry), 0) for entry in unfinished)
     if unfinished and occupied_bytes(fleet_dir, held.entries) + missing > budget_bytes:
@@ -539,30 +561,58 @@ def _resume_held(fleet_dir, held, handles):
             f"[pirateface] smart-seed: looking up {len(repos)} held torrent{'' if len(repos) == 1 else 's'}", flush=True
         )
     for infohash, repo_id in repos.items():
-        try:
-            atp = _torrent_params(
-                SimpleNamespace(infohash=infohash, repo_id=repo_id), torrent_file(fleet_dir, infohash)
-            )
-        except FetchError as e:
-            print(f"[pirateface] smart-seed: {repo_id}: {e}; not re-added")
+        atp = _held_params(fleet_dir, infohash, repo_id)
+        if atp is None:
             continue
-        ti = atp.ti
-        if ti is not None:
-            try:
-                files_in(lt.bdecode(ti.info_section()))
-            except Unsafe as e:
-                print(f"[pirateface] smart-seed: {repo_id}: {e}; not re-added")
-                continue
-        elif unfinished := [entry for entry in held.entries if entry.infohash == infohash and entry.full_bytes]:
+        if atp.ti is None and (
+            unfinished := [entry for entry in held.entries if entry.infohash == infohash and entry.full_bytes]
+        ):
             size = ui.gb(sum(disk_bytes(fleet_dir, entry) for entry in unfinished))
             print(
                 f"[pirateface] smart-seed: {ui.printable(repo_id)}: its .torrent is not available, so its unfinished "
                 f"download keeps {size} of the budget, in {torrent_dir(fleet_dir, infohash)}"
             )
-        atp.save_path = str(torrent_dir(fleet_dir, infohash))
-        atp.flags |= lt.torrent_flags.default_dont_download
-        h = hash_trees.add(atp)
-        handles[infohash] = h
+        handles[infohash] = hash_trees.add(atp)
+
+
+def _held_params(fleet_dir, infohash, repo_id, retrying=False):
+    """Add-torrent params for a held torrent, with its .torrent when this folder or the site has one, else from its
+    magnet; None when it must not be added. retrying: its magnet handle is already open and stays in the session."""
+    failure = "its magnet stays" if retrying else "not re-added"
+    try:
+        atp = _torrent_params(SimpleNamespace(infohash=infohash, repo_id=repo_id), torrent_file(fleet_dir, infohash))
+    except FetchError as e:
+        print(f"[pirateface] smart-seed: {repo_id}: {e}; {failure}")
+        return None
+    if atp.ti is not None:
+        try:
+            files_in(lt.bdecode(atp.ti.info_section()))
+        except Unsafe as e:
+            print(f"[pirateface] smart-seed: {repo_id}: {e}; {failure}")
+            return None
+    atp.save_path = str(torrent_dir(fleet_dir, infohash))
+    atp.flags |= lt.torrent_flags.default_dont_download
+    return atp
+
+
+def _add_missing_torrents(fleet_dir, held, handles):
+    """A held torrent that _resume_held could only add from its magnet (the site could not be reached at startup) and
+    that no peer has sent the file list of yet seeds nothing: its files are not even checked. Ask the site for its
+    .torrent again, and add it with that, so its files are checked and seed."""
+    repos = {entry.infohash: entry.repo_id for entry in held.entries}
+    for infohash, handle in list(handles.items()):
+        if infohash not in repos or not _without_metadata(handle):
+            continue
+        atp = _held_params(fleet_dir, infohash, repos[infohash], retrying=True)
+        if atp is not None and atp.ti is not None and hash_trees.add_metadata(handle, atp):
+            print(f"[pirateface] smart-seed: {ui.printable(repos[infohash])}: got its .torrent, checking its files")
+
+
+def _without_metadata(handle):
+    """Whether a torrent still waits for its file list; False for a handle mid-removal."""
+    with contextlib.suppress(Exception):
+        return not handle.status().has_metadata
+    return False
 
 
 def _file_indexes(ti):
