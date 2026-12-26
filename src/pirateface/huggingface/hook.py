@@ -162,6 +162,29 @@ def _from_index(repo_id, filename, dest, etag, answered=None):
     cache key. The check is then Hugging Face's fingerprint when Hugging Face answers, and the torrent's own
     piece hashes (which the index's infohash commits to) when it does not.
     """
+    entry = _index_entry(repo_id)
+    torrent_checked = answered is not None and answered["files"][filename][1] is None
+    if torrent_checked:
+        fingerprint = _hub_fingerprint(repo_id, entry.commit, filename)
+        if fingerprint is not None:
+            etag, torrent_checked = fingerprint, False
+    # Checked before the download, and on the shape _place_checked can compare -- it compares against
+    # hexdigest(), which is lowercase, so normalise here rather than fetching a file that cannot match.
+    etag = _etag_hex(etag).lower()
+    if not torrent_checked and not DIGEST.fullmatch(etag):
+        raise torrent.Unavailable("Hugging Face gave no fingerprint to check the index's copy against")
+    # Hugging Face can take the file if the swarm stalls, unless the index stood in for it.
+    stall = config.PF_ONLY_STALL_TIMEOUT if answered else config.STALL_TIMEOUT
+    src = _fetch_indexed(repo_id, filename, entry, stall)
+    if not _place_checked(src, dest, etag, torrent_checked):
+        raise torrent.Unavailable("the cached index's copy is not the revision Hugging Face named")
+    checked_by = "the torrent's own hashes" if torrent_checked else "Hugging Face"
+    ui.from_index(filename, src.stat().st_size, entry.build, checked_by)
+    return True
+
+
+def _index_entry(repo_id):
+    """The cached index's entry for the repo; Unavailable says why there is none."""
     entry = mirror.resolve(repo_id)
     if entry is None:
         raise torrent.Unavailable(
@@ -169,46 +192,40 @@ def _from_index(repo_id, filename, dest, etag, answered=None):
             if mirror.broken()
             else "not in the cached index"
         )
-    torrent_checked = answered is not None and answered["files"][filename][1] is None
-    if torrent_checked:
-        # The index has no fingerprint to check against. Ask Hugging Face for the real one when it answers:
-        # the bytes are then held to that, not to nothing. Only when Hugging Face cannot answer is the
-        # torrent's own hashes the check. An answer that lacks the file is an answer: don't fall through
-        # to the torrent's own hashes when Hugging Face is reachable and has nothing to give.
-        try:
-            from pirateface.seed import hub
+    return entry
 
-            files = hub.model(repo_id, entry.commit)[2]
-        except Exception as e:
-            log(
-                f"{filename}: Hugging Face could not answer with a fingerprint ({e}); the torrent's own hashes are the check"
-            )
-        else:
-            pair = files.get(filename)
-            if not (pair and pair[0]):
-                raise torrent.Unavailable(f"Hugging Face answered but has no fingerprint for {filename}")
-            etag = _etag_hex(pair[0]).lower()
-            torrent_checked = False
-    # Checked before the download, and on the shape _place_checked can compare -- it compares against
-    # hexdigest(), which is lowercase, so normalise here rather than fetching a file that cannot match.
-    etag = _etag_hex(etag).lower()
-    if not torrent_checked and not DIGEST.fullmatch(etag):
-        raise torrent.Unavailable("Hugging Face gave no fingerprint to check the index's copy against")
+
+def _hub_fingerprint(repo_id, commit, filename):
+    """Hugging Face's own fingerprint for a file the index has none for, or None when it cannot answer.
+
+    When it answers, the bytes are held to that, not to nothing. Only when it cannot is the torrent's own
+    hashes the check. An answer that lacks the file is an answer: don't fall through to the torrent's own
+    hashes when Hugging Face is reachable and has nothing to give."""
     try:
-        # Hugging Face can take the file if the swarm stalls, unless the index stood in for it.
-        stall = config.PF_ONLY_STALL_TIMEOUT if answered else config.STALL_TIMEOUT
-        src = torrent.fetch_file(repo_id, filename, stall, magnet=entry.magnet, accept_terms=_accept_terms())
+        from pirateface.seed import hub
+
+        files = hub.model(repo_id, commit)[2]
+    except Exception as e:
+        log(
+            f"{filename}: Hugging Face could not answer with a fingerprint ({e}); the torrent's own hashes are the check"
+        )
+        return None
+    pair = files.get(filename)
+    if not (pair and pair[0]):
+        raise torrent.Unavailable(f"Hugging Face answered but has no fingerprint for {filename}")
+    return _etag_hex(pair[0]).lower()
+
+
+def _fetch_indexed(repo_id, filename, entry, stall):
+    """Download the file from the swarm the index entry names."""
+    try:
+        return torrent.fetch_file(repo_id, filename, stall, magnet=entry.magnet, accept_terms=_accept_terms())
     except torrent.NotInTorrent:
         # The repo is in the index but its torrent carries only part of it: say so, before Hugging Face
         # ends up filling the rest.
         raise torrent.Unavailable(
             f"the cached index's copy of {repo_id} (build {entry.build}) does not have this file"
         ) from None
-    if not _place_checked(src, dest, etag, torrent_checked):
-        raise torrent.Unavailable("the cached index's copy is not the revision Hugging Face named")
-    checked_by = "the torrent's own hashes" if torrent_checked else "Hugging Face"
-    ui.from_index(filename, src.stat().st_size, entry.build, checked_by)
-    return True
 
 
 def _place_checked(src, dest, etag, torrent_checked=False):
