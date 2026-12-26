@@ -121,6 +121,9 @@ def _from_torrent(filename, etag, dest):
     repo_type, repo_id = _repo.get()
     if repo_id is None or repo_type not in (None, "model"):
         return False
+    if config.SWARM_UPLOAD_RATE_ERROR:
+        # Hook mode runs inside another Python program: never let a mistyped PF_MAX_UPLOAD_RATE raise SystemExit.
+        raise torrent.Unavailable(config.SWARM_UPLOAD_RATE_ERROR)
     # Set when Pirate Face answered for Hugging Face: the etag is then the listing's sha256 (or the cached
     # index's stand-in), and there is no Hugging Face to finish the file if the swarm stalls.
     answered = transport.ANSWERED.get((repo_id, filename))

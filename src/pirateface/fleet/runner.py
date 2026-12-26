@@ -122,7 +122,8 @@ def client_of(args, fleet_dir):
     from pirateface.fleet.qbittorrent import QBittorrentSession
 
     user.YES = user.YES or getattr(args, "yes", False)  # -y also answers the question about announcing to every tier
-    return QBittorrentSession(fleet_dir, max_down=config.SWARM_DOWNLOAD_RATE, max_up=config.SWARM_UPLOAD_RATE)
+    max_up = 1 if config.SWARM_NO_UPLOAD else config.SWARM_UPLOAD_RATE
+    return QBittorrentSession(fleet_dir, max_down=config.SWARM_DOWNLOAD_RATE, max_up=max_up)
 
 
 def fleet_dir_of(args):
@@ -135,6 +136,14 @@ def run(args):
         config.SWARM_DOWNLOAD_RATE = args.max_down
     if args.max_up is not None:
         config.SWARM_UPLOAD_RATE = args.max_up
+        config.SWARM_UPLOAD_RATE_ERROR = None
+    if config.SWARM_UPLOAD_RATE_ERROR:
+        sys.exit(f"error: {config.SWARM_UPLOAD_RATE_ERROR}")
+    if config.SWARM_NO_UPLOAD and config.SWARM_UPLOAD_RATE:
+        sys.exit(
+            "error: PF_NO_UPLOAD can't be combined with a max upload rate "
+            "(drop PF_NO_UPLOAD or --max-up/PF_MAX_UPLOAD_RATE)"
+        )
     if args.build and not read_key():
         sys.exit(
             f"error: --build needs your Pirate Face key: get it from {config.API}/settings, then set PIRATEFACE_KEY "

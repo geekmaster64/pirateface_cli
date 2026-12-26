@@ -7,6 +7,7 @@ import atexit
 import contextlib
 import signal
 import sys
+import threading
 
 import libtorrent as lt
 
@@ -17,11 +18,20 @@ from pirateface.client.torrent import staging
 from pirateface.client.torrent.state import CACHE_DIR, _handles, _lock
 
 _session = None
+_session_lock = threading.Lock()
+_closing = False
 
 
 def _get_session():
     global _session
-    if _session is None:
+    session = _session
+    if session is not None:
+        return session
+    with _session_lock:
+        if _session is not None:
+            return _session
+        if _closing:
+            raise RuntimeError("libtorrent session is shutting down")
         if config.SWARM_UPLOAD_RATE_ERROR:
             raise SystemExit(f"error: {config.SWARM_UPLOAD_RATE_ERROR}")
         debug = config.flag("PF_DEBUG")
@@ -69,9 +79,16 @@ def _get_session():
             settings["max_pex_peers"] = 0
         staging.stage_dir(CACHE_DIR)
         staging.sweep(CACHE_DIR)
-        _session = lt.session(settings)
-        alerts.start_pump(_session, debug)
-    return _session
+        session = lt.session(settings)
+        try:
+            alerts.start_pump(session, debug)
+            _session = session
+        except BaseException:
+            _session = None
+            with contextlib.suppress(BaseException):
+                alerts.stop_pump()
+            raise
+        return _session
 
 
 def apply_torrent_flags(atp):
@@ -83,7 +100,11 @@ def apply_torrent_flags(atp):
 
 @atexit.register
 def _cleanup():
-    if _session is not None:
+    global _closing
+    with _session_lock:
+        _closing = True
+        session = _session
+    if session is not None:
         # Never block interpreter exit behind a fetch thread holding _lock: give up on the snapshot and let
         # the OS reclaim the files. close() still runs below, whether or not the snapshot was taken: a session
         # left alive with its daemon pump thread blocked aborts the interpreter in finalization, which is the
@@ -96,7 +117,7 @@ def _cleanup():
                 _lock.release()
         for h in handles:
             with contextlib.suppress(Exception):
-                _session.remove_torrent(h)
+                session.remove_torrent(h)
         close()
     staging.cleanup(CACHE_DIR)
 
@@ -107,25 +128,28 @@ def close():
     A live session with a blocked daemon pump thread aborts the interpreter in finalization.
     """
     global _session
-    if _session is None:
-        return
-    try:
-        alerts.stop_pump()
-    except KeyboardInterrupt:
-        pass  # Ctrl-C landing in the pump join at exit
-    finally:
-        _session = None
+    with _session_lock:
+        if _session is None:
+            return
+        try:
+            alerts.stop_pump()
+        except KeyboardInterrupt:
+            pass  # Ctrl-C landing in the pump join at exit
+        finally:
+            _session = None
 
 
 def goodbye():
     """After Ctrl-C, before pf says it stopped: end the session here, where the wait can be explained. libtorrent tells
     every tracker that its torrents stop, and gives a slow tracker 5 seconds."""
-    if _session is None:
+    with _session_lock:
+        session = _session
+    if session is None:
         return
     with contextlib.suppress(ValueError):  # not in the main thread
         # Python runs no handler of its own while libtorrent shuts down: this lets a second Ctrl-C end the process.
         signal.signal(signal.SIGINT, signal.SIG_DFL)
-    if _session.get_torrents():
+    if session.get_torrents():
         print(
             "\nStopping: telling the trackers, which can take some seconds. Complete files and pieces are kept; "
             "press Ctrl-C again to stop at once.",

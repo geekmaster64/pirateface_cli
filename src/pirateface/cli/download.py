@@ -11,6 +11,7 @@ def _swarm_settings(config, args):
     config.SWARM_NO_DHT = args.no_dht or config.SWARM_NO_DHT
     if args.upload_rate is not None:
         config.SWARM_UPLOAD_RATE = args.upload_rate
+        config.SWARM_UPLOAD_RATE_ERROR = None
     if args.download_rate is not None:
         config.SWARM_DOWNLOAD_RATE = args.download_rate
 
