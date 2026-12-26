@@ -73,6 +73,79 @@ def _file_index(ti, filename):
     return None
 
 
+def _torrent_and_info(data):
+    """(torrent dict, info dict) of a .torrent's bytes or of its decoded info dict, whose torrent dict is empty."""
+    if isinstance(data, dict):
+        return {}, data
+    torrent = lt.bdecode(data)
+    if not isinstance(torrent, dict) or not isinstance(torrent.get(b"info"), dict):
+        raise Unsafe("the torrent metadata is malformed")
+    return torrent, torrent[b"info"]
+
+
+def _torrent_name(info):
+    raw_name = info.get(b"name")
+    if not isinstance(raw_name, bytes):
+        raise Unsafe("the torrent's name is missing or not bytes")
+    try:
+        return raw_name.decode()
+    except UnicodeDecodeError as e:
+        raise Unsafe(f"the torrent's name is not UTF-8: {raw_name[:80]!r}") from e
+
+
+def _is_length(value):
+    return type(value) is int and value >= 0
+
+
+def _single_file(name, info):
+    """(path, size) of the one file of a torrent without a file list."""
+    length = info.get(b"length")
+    if not _is_length(length):
+        raise Unsafe(f"{name}: the torrent has no file list this client can read")  # BEP 52 v2 only or malformed
+    return name, length
+
+
+def _path_parts(name, f):
+    """The decoded path components of one entry of the torrent's file list."""
+    raw_path = f.get(b"path")
+    if not isinstance(raw_path, list) or not all(isinstance(part, bytes) for part in raw_path):
+        raise Unsafe(f"{name}: a file in the torrent has a malformed path")
+    try:
+        parts = [part.decode() for part in raw_path]
+    except UnicodeDecodeError as e:
+        raise Unsafe(f"{name}: refusing {raw_path!r}: a path that is not UTF-8") from e
+    if not parts:
+        raise Unsafe(f"{name}: a file in the torrent has no path")
+    return parts
+
+
+def _listed_file(name, f):
+    """(path, size) of one entry of the torrent's file list, or None for a pad file."""
+    if not isinstance(f, dict):
+        raise Unsafe(f"{name}: a file entry in the torrent is malformed")
+    attr = f.get(b"attr", b"")
+    if not isinstance(attr, bytes):
+        raise Unsafe(f"{name}: a file entry has invalid attributes")
+    if b"p" in attr:
+        return None
+    parts = _path_parts(name, f)
+    if parts[0] == PAD_DIR:
+        return None  # a pad folder written out by hand, without attr=p to say so
+    length = 0 if b"l" in attr and b"length" not in f else f.get(b"length")
+    if not _is_length(length):
+        raise Unsafe(f"{name}: a file in the torrent has a malformed length")
+    return "/".join(parts), length
+
+
+def _listed_files(name, info):
+    """(path, size) of each file in the torrent's file list, pad files left out."""
+    raw_files = info.get(b"files")
+    if not isinstance(raw_files, list):
+        raise Unsafe(f"{name}: the torrent's file list is malformed")
+    listed = (_listed_file(name, f) for f in raw_files)
+    return [entry for entry in listed if entry is not None]
+
+
 def files_in(data):
     """(path, size, web seed URL or None) for each file in a .torrent, BEP 47 pad files left out.
 
@@ -83,54 +156,10 @@ def files_in(data):
     download gate does, from the handle) needs no round trip. An info dict carries no BEP 19 web seed, so
     the third element is None.
     """
-    if isinstance(data, dict):
-        torrent, info = {}, data
-    else:
-        torrent = lt.bdecode(data)
-        if not isinstance(torrent, dict) or not isinstance(torrent.get(b"info"), dict):
-            raise Unsafe("the torrent metadata is malformed")
-        info = torrent[b"info"]
-    raw_name = info.get(b"name")
-    if not isinstance(raw_name, bytes):
-        raise Unsafe("the torrent's name is missing or not bytes")
-    try:
-        name = raw_name.decode()
-    except UnicodeDecodeError as e:
-        raise Unsafe(f"the torrent's name is not UTF-8: {raw_name[:80]!r}") from e
+    torrent, info = _torrent_and_info(data)
+    name = _torrent_name(info)
     single = b"files" not in info
-    if single:
-        length = info.get(b"length")
-        if type(length) is not int or length < 0:
-            raise Unsafe(f"{name}: the torrent has no file list this client can read")  # BEP 52 v2 only or malformed
-        entries = [(name, length)]
-    else:
-        raw_files = info.get(b"files")
-        if not isinstance(raw_files, list):
-            raise Unsafe(f"{name}: the torrent's file list is malformed")
-        entries = []
-        for f in raw_files:
-            if not isinstance(f, dict):
-                raise Unsafe(f"{name}: a file entry in the torrent is malformed")
-            attr = f.get(b"attr", b"")
-            if not isinstance(attr, bytes):
-                raise Unsafe(f"{name}: a file entry has invalid attributes")
-            if b"p" in attr:
-                continue
-            raw_path = f.get(b"path")
-            if not isinstance(raw_path, list) or not all(isinstance(part, bytes) for part in raw_path):
-                raise Unsafe(f"{name}: a file in the torrent has a malformed path")
-            try:
-                parts = [part.decode() for part in raw_path]
-            except UnicodeDecodeError as e:
-                raise Unsafe(f"{name}: refusing {raw_path!r}: a path that is not UTF-8") from e
-            if not parts:
-                raise Unsafe(f"{name}: a file in the torrent has no path")
-            if parts[0] == PAD_DIR:
-                continue  # a pad folder written out by hand, without attr=p to say so
-            length = 0 if b"l" in attr and b"length" not in f else f.get(b"length")
-            if type(length) is not int or length < 0:
-                raise Unsafe(f"{name}: a file in the torrent has a malformed length")
-            entries.append(("/".join(parts), length))
+    entries = [_single_file(name, info)] if single else _listed_files(name, info)
     why = unsafe_path(name) or next(iter(info_problems(info, [p for p, _ in entries])), None)
     if why:
         raise Unsafe(f"{name}: refusing {why}")

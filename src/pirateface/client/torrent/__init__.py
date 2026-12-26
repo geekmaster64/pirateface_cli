@@ -65,6 +65,39 @@ def _open(repo_id, filename, magnet, accept_terms):
     return h, ti, i, fs.file_size(i), Path(h.status().save_path) / fs.file_path(i)
 
 
+def _begin_fetch(repo_id, h, ti, i):
+    """Ask the swarm for file i and count one more fetch in flight. Callers hold _setup_lock."""
+    # Set all priorities in one call (all-skipped for a moment drops the web seed), from our own set:
+    # libtorrent applies them lazily, so reading them back across threads loses updates.
+    # Keep accumulating wanted files: from_pretrained fetches several files in parallel.
+    with _lock:
+        wanted = _wanted.setdefault(repo_id, set())
+        wanted.add(i)
+        h.prioritize_pieces(_pieces_for(ti, wanted))
+        # Counted only after the priorities are in place: an exception above
+        # must not leave a phantom in-flight fetch behind.
+        _active[repo_id] = _active.get(repo_id, 0) + 1
+
+
+def _unwant(repo_id, h, ti, i):
+    """Stop asking for file i after its fetch failed, unless another fetch of the repo is in flight."""
+    # A failed fetch must not leave its file wanted forever: at priority 4 the
+    # torrent never reaches "finished" again, which would disable the re-add path.
+    with _idle_cv:
+        wanted = _wanted[repo_id]
+        if i in wanted and _active.get(repo_id, 0) <= 1:
+            wanted.discard(i)
+            with contextlib.suppress(Exception):
+                h.prioritize_pieces(_pieces_for(ti, wanted))
+
+
+def _end_fetch(repo_id):
+    """Count one fetch less in flight and wake whoever waits for the repo to go idle."""
+    with _idle_cv:
+        _active[repo_id] -= 1
+        _idle_cv.notify_all()
+
+
 def fetch_file(repo_id, filename, stall_timeout=config.STALL_TIMEOUT, magnet=None, accept_terms=None):
     with _setup_lock(repo_id):
         h, ti, i, size, path = _open(repo_id, filename, magnet, accept_terms)
@@ -74,32 +107,13 @@ def fetch_file(repo_id, filename, stall_timeout=config.STALL_TIMEOUT, magnet=Non
 
     with _setup_lock(repo_id):
         h, ti, i, size, path = _open(repo_id, filename, magnet, accept_terms)
-        # Set all priorities in one call (all-skipped for a moment drops the web seed), from our own set:
-        # libtorrent applies them lazily, so reading them back across threads loses updates.
-        # Keep accumulating wanted files: from_pretrained fetches several files in parallel.
-        with _lock:
-            wanted = _wanted.setdefault(repo_id, set())
-            wanted.add(i)
-            h.prioritize_pieces(_pieces_for(ti, wanted))
-            # Counted only after the priorities are in place: an exception above
-            # must not leave a phantom in-flight fetch behind.
-            _active[repo_id] = _active.get(repo_id, 0) + 1
-
+        _begin_fetch(repo_id, h, ti, i)
     try:
         _wait_for_download(h, i, size, stall_timeout)
         alerts.flush_to_disk(h)
         return path
     except BaseException:
-        # A failed fetch must not leave its file wanted forever: at priority 4 the
-        # torrent never reaches "finished" again, which would disable the re-add path.
-        with _idle_cv:
-            wanted = _wanted[repo_id]
-            if i in wanted and _active.get(repo_id, 0) <= 1:
-                wanted.discard(i)
-                with contextlib.suppress(Exception):
-                    h.prioritize_pieces(_pieces_for(ti, wanted))
+        _unwant(repo_id, h, ti, i)
         raise
     finally:
-        with _idle_cv:
-            _active[repo_id] -= 1
-            _idle_cv.notify_all()
+        _end_fetch(repo_id)
