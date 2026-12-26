@@ -27,9 +27,10 @@ def run(args):
         return 1
 
     errors = []
+    snapshots = {}
     entries = _collect_blobs(root, errors)
     total_readable, total_store_bytes, store_file_count, per_repo_count = _summarize(entries)
-    shared, by_digest = _hash_entries(entries, errors)
+    shared, by_digest = _hash_entries(entries, errors, snapshots=snapshots)
     dups, per_repo_dups = _find_duplicates(by_digest, shared)
 
     # Blobs with st_nlink > 1 are pinned by another hardlink (e.g. SEEDS/): the
@@ -83,6 +84,7 @@ def run(args):
         per_repo_reclaim,
         pinned_dup_files,
         pinned_per_repo_files,
+        snapshots=snapshots,
     )
     return 0
 

@@ -2,7 +2,11 @@
 
 import contextlib
 import os
+import stat
 import sys
+import uuid
+
+from pirateface.dedupe.candidates import _file_snapshot
 
 
 def _unpinned_reclaim(files):
@@ -13,8 +17,10 @@ def _unpinned_reclaim(files):
 
 def _same_file(a, b):
     try:
-        sa, sb = a.stat(), b.stat()
-        return sa.st_ino == sb.st_ino and sa.st_dev == sb.st_dev
+        sa, sb = a.lstat(), b.lstat()
+        return (
+            stat.S_ISREG(sa.st_mode) and stat.S_ISREG(sb.st_mode) and sa.st_ino == sb.st_ino and sa.st_dev == sb.st_dev
+        )
     except OSError:
         return False
 
@@ -53,31 +59,54 @@ def _find_duplicates(by_digest, shared):
     return dups, per_repo_dups
 
 
-def _link_to(target_path, blob):
+def _link_to(target_path, blob, *, target_snap=None, blob_snap=None, snapshots=None):
     if _same_file(target_path, blob):
         return True
     try:
-        before = blob.stat()
+        before_target = target_path.lstat()
+        before = blob.lstat()
     except OSError as e:
         print(f"skip {blob}: {e}", file=sys.stderr)
         return False
-    tmp = blob.with_name(blob.name + ".dedupe-tmp")
-    with contextlib.suppress(OSError):
-        tmp.unlink()
+    # Check full target snapshot (including ctime) before os.link() so an in-place rewrite with a restored
+    # mtime is caught. Across os.link() and replace(), exclude target ctime because linking and renaming
+    # legitimately update the target inode's ctime on POSIX; refresh snapshots[target_path] afterwards.
+    before_target_full = _file_snapshot(before_target, include_ctime=True)
+    before_target_snap = _file_snapshot(before_target, include_ctime=False)
+    before_blob_snap = _file_snapshot(before, include_ctime=True)
+    if before_target_full is None or before_blob_snap is None:
+        print(f"skip {blob}: not a regular file", file=sys.stderr)
+        return False
+    if before.st_nlink > 1:
+        print(f"skip {blob}: file is pinned by another hardlink", file=sys.stderr)
+        return False
+    if (target_snap is not None and before_target_full != target_snap) or (
+        blob_snap is not None and before_blob_snap != blob_snap
+    ):
+        print(f"skip {blob}: file changed since hashing", file=sys.stderr)
+        return False
+    tmp = blob.with_name(f".{blob.name}.{os.getpid()}.{uuid.uuid4().hex}.dedupe-tmp")
     try:
         os.link(target_path, tmp)
     except OSError as e:
         print(f"skip {blob}: {e}", file=sys.stderr)
         return False
     try:
-        after = blob.stat()
+        tmp_stat = tmp.lstat()
+        after_target = target_path.lstat()
+        after = blob.lstat()
     except OSError as e:
         print(f"skip {blob}: {e}", file=sys.stderr)
         with contextlib.suppress(OSError):
             tmp.unlink()
         return False
-    # The file changed between our check and the link: keep the original.
-    if after.st_ino != before.st_ino or after.st_size != before.st_size or after.st_mtime_ns != before.st_mtime_ns:
+    # Either file changed (or target was transiently swapped during os.link): keep the original.
+    if (
+        _file_snapshot(tmp_stat, include_ctime=False) != before_target_snap
+        or _file_snapshot(after_target, include_ctime=False) != before_target_snap
+        or _file_snapshot(after, include_ctime=True) != before_blob_snap
+        or after.st_nlink > 1
+    ):
         print(f"skip {blob}: file changed during dedupe", file=sys.stderr)
         with contextlib.suppress(OSError):
             tmp.unlink()
@@ -89,22 +118,46 @@ def _link_to(target_path, blob):
         with contextlib.suppress(OSError):
             tmp.unlink()
         return False
-    if not _same_file(target_path, blob):
+    try:
+        final_target = target_path.lstat()
+        final_blob = blob.lstat()
+    except OSError:
         print(f"skip {blob}: replacement did not take effect", file=sys.stderr)
         return False
+    if (
+        _file_snapshot(final_target, include_ctime=False) != before_target_snap
+        or final_target.st_ino != final_blob.st_ino
+        or final_target.st_dev != final_blob.st_dev
+    ):
+        print(f"skip {blob}: replacement did not take effect", file=sys.stderr)
+        return False
+    if snapshots is not None and target_path in snapshots:
+        snapshots[target_path] = _file_snapshot(final_target, include_ctime=True)
     return True
 
 
-def _apply_dedupe(dups, per_repo_dups, shared, reclaim, per_repo_reclaim, pinned_dup_files, pinned_per_repo_files):
+def _apply_dedupe(
+    dups,
+    per_repo_dups,
+    shared,
+    reclaim,
+    per_repo_reclaim,
+    pinned_dup_files,
+    pinned_per_repo_files,
+    snapshots=None,
+):
     applied_dups = 0
     applied_per_repo = 0
+    snaps = snapshots or {}
 
     # Shared-store duplicates first, then cross-repo / per-repo duplicates.
     # Pinning blobs (another hardlink keeps the old inode alive) reclaim 0 bytes: leave them.
     unpinned_dups = [d for d in dups if d[4] <= 1]
     for _repo_name, blob, _size, digest, _nlink in unpinned_dups:
         target_path, _, _ = shared[digest]
-        applied_dups += _link_to(target_path, blob)
+        applied_dups += _link_to(
+            target_path, blob, target_snap=snaps.get(target_path), blob_snap=snaps.get(blob), snapshots=snaps
+        )
 
     unpinned_groups = []
     for digest, files in per_repo_dups.items():
@@ -112,7 +165,9 @@ def _apply_dedupe(dups, per_repo_dups, shared, reclaim, per_repo_reclaim, pinned
         dup_files = [(r, b, s, n) for r, b, s, n in files[1:] if n <= 1]
         unpinned_groups.append((digest, files[0], dup_files))
         for _repo_name, blob, _size, _nlink in dup_files:
-            applied_per_repo += _link_to(keep, blob)
+            applied_per_repo += _link_to(
+                keep, blob, target_snap=snaps.get(keep), blob_snap=snaps.get(blob), snapshots=snaps
+            )
 
     total_unpinned_per_repo = sum(len(dups_) for _d, _k, dups_ in unpinned_groups)
     print(

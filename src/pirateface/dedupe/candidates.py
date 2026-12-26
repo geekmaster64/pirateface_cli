@@ -14,6 +14,22 @@ def _cache_root():
     return Path(raw) if raw else DEFAULT_CACHE
 
 
+def _is_linked(path):
+    return path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction())
+
+
+def _is_real_dir(path):
+    return not _is_linked(path) and path.is_dir()
+
+
+def _file_snapshot(st, *, include_ctime=True):
+    """Regular-file identity tuple from an lstat result, or None for non-regular files."""
+    if st.st_mode & 0o170000 != 0o100000:
+        return None
+    base = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+    return (*base, st.st_ctime_ns) if include_ctime else base
+
+
 def _is_regular_file(path):
     try:
         return path.lstat().st_mode & 0o170000 == 0o100000
@@ -24,9 +40,11 @@ def _is_regular_file(path):
 def _stat_entry(blob, errors, where, kind, repo_name):
     """(path, size, dev, ino, kind, repo_name, nlink) for blob, or None if it cannot be stat'd."""
     try:
-        st = blob.stat()
+        st = blob.lstat()
     except OSError as e:
         errors.append(f"{where}: {e}")
+        return None
+    if st.st_mode & 0o170000 != 0o100000:
         return None
     return (blob, st.st_size, st.st_dev, st.st_ino, kind, repo_name, st.st_nlink)
 
@@ -39,14 +57,19 @@ def _collect_blobs(root, errors):
     """
     entries = []
     store = root / "blobs"
-    if store.is_dir():
+    if _is_linked(store):
+        errors.append("shared store: skipped symlinked directory")
+    elif _is_real_dir(store):
         try:
             sidedirs = sorted(store.iterdir())
         except OSError as e:
             errors.append(f"shared store: {e}")
             sidedirs = []
         for sidedir in sidedirs:
-            if not sidedir.is_dir():
+            if _is_linked(sidedir):
+                errors.append(f"shared store/{sidedir.name}: skipped symlinked directory")
+                continue
+            if not _is_real_dir(sidedir):
                 continue
             try:
                 side_entries = sorted(sidedir.iterdir())
@@ -65,10 +88,18 @@ def _collect_blobs(root, errors):
         errors.append(f"cache root: {e}")
         repos = []
     for repo in repos:
-        if not repo.is_dir() or repo.name in ("blobs", ".locks"):
+        if repo.name in ("blobs", ".locks"):
+            continue
+        if _is_linked(repo):
+            errors.append(f"{repo.name}: skipped symlinked directory")
+            continue
+        if not _is_real_dir(repo):
             continue
         blobs = repo / "blobs"
-        if not blobs.is_dir():
+        if _is_linked(blobs):
+            errors.append(f"{repo.name}/blobs: skipped symlinked directory")
+            continue
+        if not _is_real_dir(blobs):
             continue
         try:
             repo_entries = sorted(blobs.iterdir())
