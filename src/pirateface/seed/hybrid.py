@@ -401,6 +401,79 @@ def _encode(name, trackers, plen, tree, files, layers, pieces):
     return bencode(torrent), hashlib.sha1(encoded_info).hexdigest(), hashlib.sha256(encoded_info).hexdigest()
 
 
+def _drain_block_file(block_file, path, blocks):
+    """Move one file's block hashes from its temporary file into blocks, then close the file."""
+    try:
+        blocks.begin(path)
+        block_file.seek(0)
+        while digest := block_file.read(32):
+            blocks.add(digest)
+    finally:
+        block_file.close()
+
+
+def _close_block_file(future):
+    """Close the block hash file of a result nobody drained."""
+    try:
+        result = future.result()
+    except BaseException:
+        return  # the failed worker already closed its own block hash file
+    if result[-1] is not None:
+        result[-1].close()
+
+
+def _hash_pending(pending, hash_one, stop, threads, sums, blocks, on_file):
+    """{source index: (size, root, layer, v1 piece hashes)} of the pending (source index, path, opener) files.
+    Runs hash_one(opener) in threads, at most threads*2 files at once, and commits each result in torrent order.
+    stop: set on the way out, so that workers still running end early."""
+    results = {}
+    outstanding = []  # (source index, path, future) not drained yet, in torrent order
+    remaining = iter(pending)
+    pool = ThreadPoolExecutor(max_workers=threads)
+
+    def submit_next():
+        if (following := next(remaining, None)) is not None:
+            index, path, opener = following
+            outstanding.append((index, path, pool.submit(hash_one, opener)))
+
+    try:
+        for _ in range(threads * 2):
+            submit_next()
+        while outstanding:
+            index, path, future = outstanding[0]
+            size, root, layer, file_pieces, whole_hex, block_file = future.result()
+            outstanding.pop(0)
+            if block_file is not None:
+                _drain_block_file(block_file, path, blocks)
+            # Commit each contiguous prefix as soon as its proof hashes are in order.
+            # Waiting until the final encoding pass loses all progress on interruption.
+            results[index] = (size, root, layer, file_pieces)
+            if sums is not None:
+                sums[path] = whole_hex
+            if on_file:
+                on_file(path, results[index])
+            submit_next()
+    finally:
+        # Cancelling queued futures alone leaves running downloads reading entire shards.
+        stop.set()
+        pool.shutdown(wait=True, cancel_futures=True)
+        for _, _, future in outstanding:
+            _close_block_file(future)
+    return results
+
+
+def _assemble(name, sources, trackers, plen, done, results):
+    """The finished torrent from every file's hashes, in torrent order: from done, else from results."""
+    files, tree, layers, piece_chunks = [], {}, {}, []
+    pad_index, padded = 0, len(sources) > 1
+    for index, (parts, _) in enumerate(sources):
+        path = "/".join(parts)
+        size, root, layer, file_pieces = done[path] if done and path in done else results[index]
+        piece_chunks.append(file_pieces)
+        pad_index = _file_entries(files, tree, layers, parts, size, root, layer, plen, pad_index, padded)
+    return _encode(name, trackers, plen, tree, files, layers, b"".join(piece_chunks))
+
+
 def _build_parallel(name, sources, trackers, plen, sums, blocks, done, on_file, threads):
     """Hash files concurrently, then assemble in torrent order: the same bytes build_from() builds one file
     at a time. At most threads*2 files are hashed at once and each file's block hashes are drained into
@@ -409,11 +482,8 @@ def _build_parallel(name, sources, trackers, plen, sums, blocks, done, on_file, 
     newly hashed file, in torrent order, with that file's complete v1 piece hashes."""
     per_piece = blocks_per_piece(plen)
     piece_pad = _merkle([ZERO] * per_piece, ZERO)
-    padded = len(sources) > 1
-    pending = [
-        (index, opener) for index, (parts, opener) in enumerate(sources) if not (done and "/".join(parts) in done)
-    ]
-
+    named = [(index, "/".join(parts), opener) for index, (parts, opener) in enumerate(sources)]
+    pending = [source for source in named if not (done and source[1] in done)]
     stop = Event()
 
     def hash_one(opener):
@@ -424,67 +494,11 @@ def _build_parallel(name, sources, trackers, plen, sums, blocks, done, on_file, 
             per_piece=per_piece,
             plen=plen,
             piece_pad=piece_pad,
-            padded=padded,
+            padded=len(sources) > 1,
             keep_sums=sums is not None,
             keep_blocks=blocks is not None,
             stop=stop,
         )
 
-    results = {}  # source index -> (size, root, layer, v1 piece hashes)
-    outstanding = []  # (source index, future) not drained yet, in torrent order
-    remaining = iter(pending)
-    pool = ThreadPoolExecutor(max_workers=threads)
-    try:
-        for _ in range(min(threads * 2, len(pending))):
-            index, opener = next(remaining)
-            outstanding.append((index, pool.submit(hash_one, opener)))
-        while outstanding:
-            index, future = outstanding[0]
-            size, root, layer, file_pieces, whole_hex, block_file = future.result()
-            outstanding.pop(0)
-            path = "/".join(sources[index][0])
-            if block_file is not None:
-                try:
-                    if blocks is not None:
-                        blocks.begin(path)
-                        block_file.seek(0)
-                        while digest := block_file.read(32):
-                            blocks.add(digest)
-                finally:
-                    block_file.close()
-            # Commit each contiguous prefix as soon as its proof hashes are in order.
-            # Waiting until the final encoding pass loses all progress on interruption.
-            results[index] = (size, root, layer, file_pieces)
-            if sums is not None:
-                sums[path] = whole_hex
-            if on_file:
-                on_file(path, results[index])
-            nxt = next(remaining, None)
-            if nxt is not None:
-                outstanding.append((nxt[0], pool.submit(hash_one, nxt[1])))
-    finally:
-        # Cancelling queued futures alone leaves running downloads reading entire shards.
-        stop.set()
-        pool.shutdown(wait=True, cancel_futures=True)
-
-        def close_result(future):
-            try:
-                result = future.result()
-            except BaseException:
-                return  # the failed worker already closed its own block hash file
-            if result[-1] is not None:
-                result[-1].close()
-
-        for _, future in outstanding:
-            close_result(future)
-    files, tree, layers, piece_chunks = [], {}, {}, []
-    pad_index = 0
-    for index, (parts, _) in enumerate(sources):
-        path = "/".join(parts)
-        if done and path in done:
-            size, root, layer, file_pieces = done[path]
-        else:
-            size, root, layer, file_pieces = results[index]
-        piece_chunks.append(file_pieces)
-        pad_index = _file_entries(files, tree, layers, parts, size, root, layer, plen, pad_index, padded)
-    return _encode(name, trackers, plen, tree, files, layers, b"".join(piece_chunks))
+    results = _hash_pending(pending, hash_one, stop, threads, sums, blocks, on_file)
+    return _assemble(name, sources, trackers, plen, done, results)

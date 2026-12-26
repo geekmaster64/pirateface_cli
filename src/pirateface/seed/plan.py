@@ -32,15 +32,26 @@ def plan(repo, commit, listed):
     return packing_name(repo, commit), files
 
 
-def plan_folder(repo, src, revision):
-    """(Hugging Face's answer about the commit, name, files) for a folder that holds the files of repo at revision.
-    Without a revision: the commit of a Hugging Face cache snapshot, else the recent commit that src holds every file
-    of. When src holds several: the one with the most files, as src also holds an older commit to which files were
-    added. Among those the newest, only if all of them pack the same files. Stops before any hashing."""
+def _snapshot_revision(repo, src, revision):
+    """revision, or without one the commit src is named after when it is a Hugging Face cache snapshot of repo."""
     snapshot = Path(src).resolve()
     if snapshot.parts[-3:-1] == (f"models--{repo_folder(repo)}", "snapshots") and COMMIT_ANY.fullmatch(snapshot.name):
-        revision = revision or snapshot.name
-    print(f"==> Comparing {src} with the files of huggingface.co/{repo}")
+        return revision or snapshot.name
+    return revision
+
+
+def _differences_message(repo, src, commit, found):
+    more = f"\n    and {len(found) - 20} more" if len(found) > 20 else ""
+    return (
+        f"{src} does not hold the files of {repo} at commit {commit}:\n    "
+        + "\n    ".join(found[:20])
+        + f"{more}\nDownload them again, or pass --revision <commit>, the full 40-character commit ID they came from"
+    )
+
+
+def _fitting_commits(repo, src, revision):
+    """(Hugging Face's answer, name, files) of each commit whose files src holds, newest first.
+    When there is none, raises the reason why the newest commit does not fit."""
     fits, problem = [], None  # problem: why the newest commit does not fit
     for answer, listed in hub.revisions(repo, revision):
         try:
@@ -49,16 +60,16 @@ def plan_folder(repo, src, revision):
             problem = problem or f"{e}\nThat is at commit {answer['sha']}"
             continue
         if found := package.differences(src, files):
-            more = f"\n    and {len(found) - 20} more" if len(found) > 20 else ""
-            problem = problem or (
-                f"{src} does not hold the files of {repo} at commit {answer['sha']}:\n    "
-                + "\n    ".join(found[:20])
-                + f"{more}\nDownload them again, or pass --revision <commit>, the full 40-character commit ID they came from"
-            )
+            problem = problem or _differences_message(repo, src, answer["sha"], found)
         else:
             fits.append((answer, name, files))
     if not fits:
         raise SeedError(problem)
+    return fits
+
+
+def _newest_largest_fit(repo, src, fits):
+    """The newest of the fits with the most files; raises when those do not all pack the same files."""
     most = max(len(files) for _, _, files in fits)
     fits = [fit for fit in fits if len(fit[2]) == most]
     packs = [{(f["path"], f["size"], f["sha256"], f["blobId"]) for f in files} for _, _, files in fits]
@@ -68,14 +79,34 @@ def plan_folder(repo, src, revision):
             + "\n    ".join(answer["sha"] for answer, _, _ in fits)
             + f"\nThey differ in {', '.join(differ[:5])}. Rerun with --revision <commit>"
         )
-    if not any(f["sha256"] for f in fits[0][2]):
+    return fits[0]
+
+
+def _require_lfs(repo, commit, files):
+    if not any(f["sha256"] for f in files):
         raise SeedError(
-            f"{repo} has no LFS files at commit {fits[0][0]['sha']}. Pirate Face checks a model by the SHA-256 of its LFS "
+            f"{repo} has no LFS files at commit {commit}. Pirate Face checks a model by the SHA-256 of its LFS "
             "files, so it does not accept a repo without them"
         )
-    packed = {f["path"] for f in fits[0][2]}
+
+
+def _report_extra_files(src, files):
+    """Say which files of src stay out of the torrent because the commit does not have them."""
+    packed = {f["path"] for f in files}
     local = (p.relative_to(src).as_posix() for p in Path(src).rglob("*") if p.is_file())
     if extra := sorted(p for p in local if p not in packed and not is_skipped_path(p)):
         print(f"    ignoring {ui.many(len(extra), 'file')} that the commit does not have, such as {extra[0]}")
-    print(f"    commit {fits[0][0]['sha']}")
-    return fits[0]
+
+
+def plan_folder(repo, src, revision):
+    """(Hugging Face's answer about the commit, name, files) for a folder that holds the files of repo at revision.
+    Without a revision: the commit of a Hugging Face cache snapshot, else the recent commit that src holds every file
+    of. When src holds several: the one with the most files, as src also holds an older commit to which files were
+    added. Among those the newest, only if all of them pack the same files. Stops before any hashing."""
+    revision = _snapshot_revision(repo, src, revision)
+    print(f"==> Comparing {src} with the files of huggingface.co/{repo}")
+    answer, name, files = _newest_largest_fit(repo, src, _fitting_commits(repo, src, revision))
+    _require_lfs(repo, answer["sha"], files)
+    _report_extra_files(src, files)
+    print(f"    commit {answer['sha']}")
+    return answer, name, files

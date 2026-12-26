@@ -10,7 +10,7 @@ import libtorrent as lt
 
 from pirateface import magnet, ui
 from pirateface._internal.atomic import write_bytes
-from pirateface._internal.regex import COMMIT_ANY, REPO_STRICT, WEIGHT
+from pirateface._internal.regex import REPO_STRICT, WEIGHT
 from pirateface.client import api, freshness, torrent
 from pirateface.config import API, SEEDS
 from pirateface.index import seeding as index_seeding
@@ -19,6 +19,7 @@ from pirateface.seed.hybrid import BLOCK, ZERO, _merkle, blocks_per_piece, ceil_
 from pirateface.seed.per_file.command import seed_model, update_all
 from pirateface.seed.submit.command import start_seeding, submit, submit_new
 from pirateface.seed.submit.helpers import hashing_threads
+from pirateface.seed.submit.validate import check_folder, check_repo, check_revision
 from pirateface.seed.user import SeedError
 
 
@@ -239,8 +240,8 @@ def _recheck_linked(data, save_dir, v1):
         raise SeedError("qBittorrent's recheck was below 100%; the torrent was removed and the links were cleared.")
 
 
-def seed_listed(repo, src, key, per_file=False, accept_terms=None):
-    """Seed the torrent Pirate Face already lists, with whatever files src has."""
+def _fetch_listed(repo, src, accept_terms):
+    """(.torrent bytes, Pirate Face's entry) of the listed torrent that matches src best."""
     try:
         quant = matching_quant(repo, src, accept_terms)
         data = api.torrent_file(repo, quant, accept_terms=accept_terms)
@@ -251,11 +252,16 @@ def seed_listed(repo, src, key, per_file=False, accept_terms=None):
         raise SeedError(_license_message(e.status, e.error, repo, accept_terms, e.terms_url)) from e
     if not data:
         raise SeedError(f"Pirate Face has no .torrent for {repo} you can use yet (license terms?). See {API}/{repo}")
+    return data, entry
+
+
+def _listed_sizes(repo, src, data):
+    """[(path, size)] of the torrent's files, once they are safe to write and src's own weights are among them."""
     try:
-        listed = torrent.files_in(data)
+        listed = [(p, size) for p, size, _ in torrent.files_in(data)]
     except torrent.Unsafe as e:
         raise SeedError(f"Pirate Face's .torrent for {repo} lists paths pf won't write: {e}") from e
-    paths = [p for p, _, _ in listed]
+    paths = [p for p, _ in listed]
     package.check_listing(data, paths)
     mine = weights(src, [str(p.relative_to(src)) for p in Path(src).rglob("*")]) if src else set()
     if mine and not weights(src, paths):
@@ -264,14 +270,12 @@ def seed_listed(repo, src, key, per_file=False, accept_terms=None):
             f"Pirate Face doesn't list your files for {repo} yet ({', '.join(sorted(mine)[:3])}). "
             f"Submit them as their own torrent: pf submit --repo {repo} {src}"
         )
-    trackers = api.trackers(key)
-    data = package.with_trackers(data, trackers)
-    name, v1, v2, single = package.info(data)
-    freshness.warn_if_stale(repo, {p: size for p, size, _ in listed}, v1, entry)
-    out = Path(SEEDS, package.seeds_folder(repo, v1))
-    save_dir = out / "files"
-    have = package.link_existing(src, save_dir if single else save_dir / name, paths) if src else 0
-    torrent_path = out / f"{name}.torrent"
+    return listed
+
+
+def _link_and_recheck(src, destination, paths, data, save_dir, v1):
+    """Link the files src has into destination and verify them. Returns how many there are."""
+    have = package.link_existing(src, destination, paths) if src else 0
     if have:
         # The linked files must verify 100% before anything seeds, or a mismatched file would be
         # rewritten through the link. Clear the links and refuse on a failed check. A torrent the client
@@ -283,16 +287,39 @@ def seed_listed(repo, src, key, per_file=False, accept_terms=None):
             # The client already has it: do not clear the links, and say so.
             raise SeedError(str(error)) from None
         except SeedError:
-            package.clear_links(save_dir if single else save_dir / name)
+            package.clear_links(destination)
             raise
-    out.mkdir(parents=True, exist_ok=True)  # link_existing makes it only when there is a file to link
-    write_bytes(torrent_path, data, mode=0o600 if key else None)
-    rest = "" if have == len(paths) else "; the client downloads the rest"
-    print(f"==> {repo} is on Pirate Face. You have {have} of its {len(paths)} files{rest}.")
-    if not v2 and not single and 0 < have < len(paths):
+    return have
+
+
+def _report_held(repo, have, total, v1_only):
+    """Say how many of the torrent's files are here. v1_only: a multi-file torrent without v2 hashes."""
+    rest = "" if have == total else "; the client downloads the rest"
+    print(f"==> {repo} is on Pirate Face. You have {have} of its {total} files{rest}.")
+    if v1_only and 0 < have < total:
         print(
             f"    This listing is v1 only. Pieces that cross a file edge also hold the next file's bytes, so the client fetches those too and rewrites the edges of your files with the same bytes (your files stay intact). To seed only your files, rebuild it as a hybrid from a complete copy: pf seed --upgrade {repo}"
         )
+
+
+def seed_listed(repo, src, key, per_file=False, accept_terms=None):
+    """Seed the torrent Pirate Face already lists, with whatever files src has."""
+    data, entry = _fetch_listed(repo, src, accept_terms)
+    sizes = _listed_sizes(repo, src, data)
+    paths = [p for p, _ in sizes]
+    trackers = api.trackers(key)
+    data = package.with_trackers(data, trackers)
+    name, v1, v2, single = package.info(data)
+    freshness.warn_if_stale(repo, dict(sizes), v1, entry)
+
+    out = Path(SEEDS, package.seeds_folder(repo, v1))
+    save_dir = out / "files"
+    have = _link_and_recheck(src, save_dir if single else save_dir / name, paths, data, save_dir, v1)
+
+    torrent_path = out / f"{name}.torrent"
+    out.mkdir(parents=True, exist_ok=True)  # link_existing makes it only when there is a file to link
+    write_bytes(torrent_path, data, mode=0o600 if key else None)
+    _report_held(repo, have, len(paths), v1_only=not v2 and not single)
     upgrade.nudge(repo, name)
     start_seeding(repo, data, save_dir, v1, v2, name, trackers, torrent_path, wait=False, per_file=per_file)
     if per_file:
@@ -300,12 +327,10 @@ def seed_listed(repo, src, key, per_file=False, accept_terms=None):
 
 
 def seed(repo, folder=None, revision=None, per_file=False, threads=1, accept_terms=None, key_files=False):
-    if not REPO_STRICT.fullmatch(repo):
-        raise SeedError("the repo must look like author/model")
-    if revision and not COMMIT_ANY.fullmatch(revision):
-        raise SeedError("--revision must be a full 40-character commit ID")
-    if folder and not Path(folder).is_dir():
-        raise SeedError(f"{folder} is not a folder")
+    check_repo(repo)
+    check_revision(revision)
+    if folder:
+        check_folder(folder)
     key = user.load_key()
     answer = api.lookup_soft(repo, accept_terms=accept_terms)
     if answer is None:
@@ -344,110 +369,144 @@ def update_trackers():
     upgrade.nudge()
 
 
+def _check_comfyui(args):
+    if (
+        args.repo_id
+        or args.update_trackers
+        or args.update_per_file
+        or args.upgrade
+        or args.mine
+        or args.hf_cache
+        or args.dual_seed
+        or args.dry_run
+        or args.limit is not None
+        or args.max_ram_gb is not None
+    ):
+        raise SeedError("--comfyui can't be combined with other seed modes")
+
+
+def _check_dual_seed_only(args):
+    """Refuse the flags that only --dual-seed reads when it isn't given."""
+    if args.dual_seed:
+        return
+    if args.dry_run:
+        raise SeedError("--dry-run needs --dual-seed")
+    if args.limit is not None:
+        raise SeedError("--limit needs --dual-seed")
+    if args.max_ram_gb is not None:
+        raise SeedError("--max-ram-gb needs --dual-seed")
+
+
+def _run_dual_seed(args):
+    if args.repo_id and args.mine:
+        raise SeedError("--mine must not be combined with a repo")
+    if args.repo_id:
+        check_repo(args.repo_id)
+    if (
+        args.revision
+        or args.folder
+        or args.update_trackers
+        or args.update_per_file
+        or args.hf_cache
+        or args.from_cache
+        or args.upgrade
+    ):
+        raise SeedError(
+            "--dual-seed can't be combined with a repo folder, --revision, --hf-cache, --from-cache, "
+            "--update-trackers, --update-per-file or --upgrade"
+        )
+    from pirateface.seed import dual_seed
+
+    dual_seed.run(args.repo_id, args.mine, args.dry_run, limit=args.limit, max_ram_gb=args.max_ram_gb)
+
+
+def _run_magnet(args, target):
+    """target: the magnet link that args.repo_id holds or stands for."""
+    if args.revision:
+        raise SeedError("--revision can't be used with a magnet or infohash")
+    if args.update_trackers or args.update_per_file or args.hf_cache or args.from_cache or args.upgrade or args.mine:
+        raise SeedError("a magnet or infohash can't be combined with other seed modes")
+    if not args.folder:
+        raise SeedError("a magnet or infohash needs a folder: pf seed <magnet> FOLDER")
+    check_folder(args.folder)
+    magnet.seed(target, args.folder)
+    ui.star_hint()
+
+
+def _run_from_cache(args):
+    from pirateface.seed import from_cache
+
+    from_cache.seed_from_cache(args.per_file, args.comfyui)
+
+
+def _run_upgrade(args):
+    if args.repo_id:
+        upgrade.rebuild(args.repo_id)
+    elif args.mine:
+        upgrade.upgrade_mine()
+    else:
+        upgrade.switch_all()
+
+
+def _run_hf_cache(args):
+    from pirateface.seed import cache  # imports this module for seed_listed
+
+    cache.seed_cache(args.per_file, hashing_threads(args.hashing_threads))
+
+
+def _run_repo(args):
+    if not REPO_STRICT.fullmatch(args.repo_id):
+        raise SeedError(magnet.NOT_A_TARGET.format(target=args.repo_id))
+    seed(
+        args.repo_id,
+        args.folder,
+        args.revision,
+        args.per_file,
+        hashing_threads(args.hashing_threads),
+        args.accept_terms,
+        args.include_key_files,
+    )
+
+
+def _run_seed(args):
+    """pf seed: run the one mode the flags pick. The order decides which mode wins when several are given."""
+    if args.comfyui:
+        _check_comfyui(args)
+        args.from_cache = True  # --comfyui implies --from-cache
+    _check_dual_seed_only(args)
+    if args.dual_seed:
+        _run_dual_seed(args)
+    elif args.repo_id and (target := magnet.target_magnet(args.repo_id)):
+        _run_magnet(args, target)
+    elif args.update_trackers:
+        update_trackers()
+    elif args.update_per_file:
+        update_all()
+    elif args.from_cache:
+        _run_from_cache(args)
+    elif args.upgrade:
+        _run_upgrade(args)
+    elif args.hf_cache:
+        _run_hf_cache(args)
+    elif args.repo_id:
+        _run_repo(args)
+    else:
+        raise SeedError(
+            "pf seed needs a disk budget or a model\n"
+            "  pf seed --budget 100G   pledge disk space: download and seed the files that need it most\n"
+            "  pf seed --build         no disk to spare: only build missing torrents (needs your Pirate Face key)\n"
+            "  pf seed author/model    seed one model\n"
+            "Other modes: pf seed --help"
+        )
+
+
 def run(args):
     user.YES = args.yes
     try:
-        if args.cmd != "submit" and args.comfyui:
-            if (
-                args.repo_id
-                or args.update_trackers
-                or args.update_per_file
-                or args.upgrade
-                or args.mine
-                or args.hf_cache
-                or args.dual_seed
-                or args.dry_run
-                or args.limit is not None
-                or args.max_ram_gb is not None
-            ):
-                raise SeedError("--comfyui can't be combined with other seed modes")
-            args.from_cache = True  # --comfyui implies --from-cache
         if args.cmd == "submit":
             submit(args)
-        elif args.dry_run and not args.dual_seed:
-            raise SeedError("--dry-run needs --dual-seed")
-        elif args.limit is not None and not args.dual_seed:
-            raise SeedError("--limit needs --dual-seed")
-        elif args.max_ram_gb is not None and not args.dual_seed:
-            raise SeedError("--max-ram-gb needs --dual-seed")
-        elif args.dual_seed:
-            if args.repo_id and args.mine:
-                raise SeedError("--mine must not be combined with a repo")
-            if args.repo_id and not REPO_STRICT.fullmatch(args.repo_id):
-                raise SeedError("the repo must look like author/model")
-            if (
-                args.revision
-                or args.folder
-                or args.update_trackers
-                or args.update_per_file
-                or args.hf_cache
-                or args.from_cache
-                or args.upgrade
-            ):
-                raise SeedError(
-                    "--dual-seed can't be combined with a repo folder, --revision, --hf-cache, --from-cache, "
-                    "--update-trackers, --update-per-file or --upgrade"
-                )
-            from pirateface.seed import dual_seed
-
-            dual_seed.run(args.repo_id, args.mine, args.dry_run, limit=args.limit, max_ram_gb=args.max_ram_gb)
-        elif args.repo_id and (m := magnet.target_magnet(args.repo_id)):
-            if args.revision:
-                raise SeedError("--revision can't be used with a magnet or infohash")
-            if (
-                args.update_trackers
-                or args.update_per_file
-                or args.hf_cache
-                or args.from_cache
-                or args.upgrade
-                or args.mine
-            ):
-                raise SeedError("a magnet or infohash can't be combined with other seed modes")
-            if not args.folder:
-                raise SeedError("a magnet or infohash needs a folder: pf seed <magnet> FOLDER")
-            if not Path(args.folder).is_dir():
-                raise SeedError(f"{args.folder} is not a folder")
-            magnet.seed(m, args.folder)
-            ui.star_hint()
-        elif args.update_trackers:
-            update_trackers()
-        elif args.update_per_file:
-            update_all()
-        elif args.from_cache:
-            from pirateface.seed import from_cache
-
-            from_cache.seed_from_cache(args.per_file, args.comfyui)
-        elif args.upgrade:
-            if args.repo_id:
-                upgrade.rebuild(args.repo_id)
-            elif args.mine:
-                upgrade.upgrade_mine()
-            else:
-                upgrade.switch_all()
-        elif args.hf_cache:
-            from pirateface.seed import cache  # imports this module for seed_listed
-
-            cache.seed_cache(args.per_file, hashing_threads(args.hashing_threads))
-        elif args.repo_id:
-            if not REPO_STRICT.fullmatch(args.repo_id):
-                raise SeedError(magnet.NOT_A_TARGET.format(target=args.repo_id))
-            seed(
-                args.repo_id,
-                args.folder,
-                args.revision,
-                args.per_file,
-                hashing_threads(args.hashing_threads),
-                args.accept_terms,
-                args.include_key_files,
-            )
         else:
-            raise SeedError(
-                "pf seed needs a disk budget or a model\n"
-                "  pf seed --budget 100G   pledge disk space: download and seed the files that need it most\n"
-                "  pf seed --build         no disk to spare: only build missing torrents (needs your Pirate Face key)\n"
-                "  pf seed author/model    seed one model\n"
-                "Other modes: pf seed --help"
-            )
+            _run_seed(args)
     except user.RateLimited as e:
         print(f"error: {e}", file=sys.stderr)
         sys.exit(75)  # same code as package.sh, so scripts that loop over models can stop

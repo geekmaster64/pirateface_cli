@@ -1,6 +1,9 @@
 import hashlib
+import re
 import urllib.parse
+from pathlib import Path
 
+from pirateface._internal.regex import COMMIT_ANY, REPO_STRICT
 from pirateface.client import api
 from pirateface.config import API
 from pirateface.seed import hub
@@ -8,11 +11,52 @@ from pirateface.seed.submit.helpers import UPGRADE, leftover_files
 from pirateface.seed.user import SeedError
 
 
+def check_repo(repo, label="the repo"):
+    """label: what the message calls the value, such as the flag it came from."""
+    if not REPO_STRICT.fullmatch(repo):
+        raise SeedError(f"{label} must look like author/model")
+
+
+def check_revision(revision):
+    """No revision is fine: the caller then finds the commit itself."""
+    if revision and not COMMIT_ANY.fullmatch(revision):
+        raise SeedError("--revision must be a full 40-character commit ID")
+
+
+def check_folder(folder):
+    if not Path(folder).is_dir():
+        raise SeedError(f"{folder} is not a folder")
+
+
 def check_web_seed(url):
     """The site stores a direct listing's web seed (BEP 19 base URL) as given; only its form is checked here."""
     parts = urllib.parse.urlsplit(url)
     if parts.scheme != "https" or not parts.hostname or parts.username or parts.password:
         raise SeedError("--web-seed must be an https:// URL without a user name or password")
+
+
+def check_direct_flags(args):
+    """--name and --web-seed: only for direct listings, and well formed."""
+    if args.name and not args.direct:
+        raise SeedError(
+            "--name is only for direct listings (--direct): a Hugging Face model's torrent is named after its commit"
+        )
+    if args.name and not re.fullmatch(r"[A-Za-z0-9._-]+", args.name):
+        raise SeedError("--name may only use letters, numbers, . _ -")
+    if args.web_seed:
+        if not args.direct:
+            raise SeedError("--web-seed is only for direct listings (--direct)")
+        check_web_seed(args.web_seed)
+
+
+def check_submit_args(args):
+    """Stop on arguments of pf submit that can't be used, before any other work."""
+    if not (args.folder and args.repo):
+        raise SeedError("usage: pf submit --repo author/model [options] ./model-folder")
+    check_repo(args.repo, "--repo")
+    check_revision(args.revision)
+    check_direct_flags(args)
+    check_folder(args.folder)
 
 
 def check_client_version():
