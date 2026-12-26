@@ -39,6 +39,10 @@ def _entry(raw):
     if not isinstance(raw, dict):
         return None
     e = {k: raw[k] for k in ("ih", "ih2", "n", "sz", "f", "at", "note") if k in raw}
+    # libtorrent uses an all-zero hash to mean absent. The other hash can still be usable.
+    for k, width in (("ih", 40), ("ih2", 64)):
+        if e.get(k) == "0" * width:
+            del e[k]
     if not (e.get("ih") or e.get("ih2")):
         return None
     ok = (
@@ -75,19 +79,23 @@ def _same(a, b):
 
 def merge(item, repo, entry):
     """The value to put: entry first, then the newest other entries that still fit in 1000 bytes, 4 at most."""
+    entry = _entry(entry)
+    if not entry:
+        raise ValueError("this torrent has no valid entry for the DHT pointer")
+    kept = [entry]
+    if len(lt.bencode(_encode(repo, kept))) > _MAX_VALUE:
+        raise ValueError("this torrent's entry alone is over the 1000 bytes a DHT item can hold")
     horizon = max(int(time.time()), entry.get("at", 0)) + _FUTURE_SKEW
 
     def _recency(e):
         ts = e.get("at", 0)
         return 0 if ts > horizon else ts
 
-    others = sorted((e for e in entries(item, repo) if not _same(e, entry)), key=lambda e: -_recency(e))
-    kept = []
-    for e in [entry, *others]:
-        if len(kept) < _MAX_ENTRIES and len(lt.bencode(_encode(repo, [*kept, e]))) <= _MAX_VALUE:
+    for e in sorted(entries(item, repo), key=_recency, reverse=True):
+        if len(kept) == _MAX_ENTRIES:
+            break
+        if not any(_same(e, other) for other in kept) and len(lt.bencode(_encode(repo, [*kept, e]))) <= _MAX_VALUE:
             kept.append(e)
-    if not kept:
-        raise ValueError("this torrent's entry alone is over the 1000 bytes a DHT item can hold")
     return _encode(repo, kept)
 
 
