@@ -7,7 +7,8 @@ import json
 
 from pirateface._internal.atomic import write_bytes
 from pirateface.seed import user
-from pirateface.seed.hybrid import BLOCK, ceil_blocks, torrent_order
+from pirateface.seed.hybrid import BLOCK, ceil_blocks
+from pirateface.seed.plan import sorted_files
 
 STATE_FILE = user.KEY_FILE.parent / "work-lease.json"
 
@@ -35,11 +36,6 @@ def clear_files(name=None):
     """Remove the saved piece checkpoint (the progress file and the block-hash sidecar). The lease is left alone."""
     files_path(name).unlink(missing_ok=True)
     blocks_path(name).unlink(missing_ok=True)
-
-
-def sorted_files(files):
-    """A job's files in torrent order, the order the torrent lists them."""
-    return sorted(files, key=lambda f: torrent_order(f["path"].split("/")))
 
 
 def _job_key(job, plen, proofs):

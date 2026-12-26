@@ -330,15 +330,15 @@ def _seed(candidate, qbt, trackers, per_file):
         print(f"    {qbt.name}'s recheck was below 100%; removed the torrent and kept it off the cache files.")
         return
     out.mkdir(parents=True, exist_ok=True)
-    write_bytes(out / f"{candidate.name}.torrent", data)
+    write_bytes(out / f"{candidate.name}.torrent", data, mode=0o600)
     total = sum(path.stat().st_size for path in candidate.files.values())
     print(f"    {qbt.name} verified {ui.gb(total)} and is seeding {candidate.repo}.")
     if per_file:
         seed_model(data, save_dir, candidate.v1, verified=True)
 
 
-def seed_from_cache(per_file=True, comfyui=None):
-    """Match cached hashes to existing Pirate Face torrents and seed verified matches in qBittorrent."""
+def _collect_caches(comfyui):
+    """(Hugging Face snapshots by repo, file by SHA-256) over every local cache; raises when they hold no file."""
     snapshots, hf_blobs, hf_root = _huggingface_cache()
     ollama_root, ollama_blobs = _ollama_cache()
     comfyui_blobs = _comfyui_blobs(comfyui)
@@ -350,19 +350,16 @@ def seed_from_cache(per_file=True, comfyui=None):
         if comfyui:
             sources += f" or ComfyUI folder ({comfyui})"
         raise SeedError(f"no content-addressed model files found in {sources}")
-    print(f"==> Looking up {len(blobs)} file hash(es) on {API} (only hashes are sent, never file contents)")
-    repos = _repos_by_hash(blobs)
-    if not repos:
-        print("No Pirate Face listings hold any of these cache files.")
-        return
-    candidates, partial = _listings(repos, blobs, snapshots)
-    for line in partial:
-        print(line)
-    # A gated or private repo is never seeded from -y either: drop it with a one-line reason.
+    return snapshots, blobs
+
+
+def _public_only(candidates):
+    """The candidates that are public on Hugging Face. A gated or private repo is never seeded from -y either:
+    drop it with a one-line reason."""
     kept = []
     for candidate in candidates:
         try:
-            _, _, _, gated, private = hub.model(candidate.repo, None)
+            gated, private = hub.visibility(candidate.repo, None)
         except Exception:
             print(f"    Skipped {candidate.repo}: could not read it on Hugging Face")
             continue
@@ -370,18 +367,21 @@ def seed_from_cache(per_file=True, comfyui=None):
             print(f"    Skipped {candidate.repo}: {'private' if private else 'gated'} on Hugging Face")
             continue
         kept.append(candidate)
-    candidates = kept
-    if not candidates:
-        print("No complete listed torrents matched the local cache files.")
-        return
-    qbt = clients.v2_client_or_fail()
-    print(f"==> Candidate listed torrents; {qbt.name} will verify each before seeding")
+    return kept
+
+
+def _print_candidates(candidates, client_name):
+    print(f"==> Candidate listed torrents; {client_name} will verify each before seeding")
     for candidate in candidates:
         quant = f" (quant {candidate.quant})" if candidate.quant else ""
         print(
             f"    {candidate.repo}{quant}: {candidate.matched}/{candidate.total} weight file(s), "
             f"{candidate.seeders} seeds, {candidate.leechers} leechers"
         )
+
+
+def _seed_confirmed(candidates, qbt, per_file):
+    """Seed each candidate the user says yes to; one that fails does not stop the others."""
     key = trackers = None
     for candidate in candidates:
         if not user.YES and not user.ask(
@@ -395,3 +395,23 @@ def seed_from_cache(per_file=True, comfyui=None):
             _seed(candidate, qbt, trackers, per_file)
         except (OSError, package.LinkError, RuntimeError) as error:
             print(f"    Could not seed {candidate.repo}: {error}", file=sys.stderr)
+
+
+def seed_from_cache(per_file=True, comfyui=None):
+    """Match cached hashes to existing Pirate Face torrents and seed verified matches in qBittorrent."""
+    snapshots, blobs = _collect_caches(comfyui)
+    print(f"==> Looking up {len(blobs)} file hash(es) on {API} (only hashes are sent, never file contents)")
+    repos = _repos_by_hash(blobs)
+    if not repos:
+        print("No Pirate Face listings hold any of these cache files.")
+        return
+    candidates, partial = _listings(repos, blobs, snapshots)
+    for line in partial:
+        print(line)
+    candidates = _public_only(candidates)
+    if not candidates:
+        print("No complete listed torrents matched the local cache files.")
+        return
+    qbt = clients.v2_client_or_fail()
+    _print_candidates(candidates, qbt.name)
+    _seed_confirmed(candidates, qbt, per_file)

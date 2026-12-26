@@ -1,19 +1,14 @@
-"""#401: a hash check of files already on disk is not a stall; the manifest survives a mid-cycle restart."""
+"""#401: a hash check of files already on disk is not a stall."""
 
-import tempfile
 import time
 import unittest
-from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
 import libtorrent as lt
 
-from pirateface import config
-from pirateface.fleet import runner
-from pirateface.fleet.plan import Plan, PlanFile, PlanModel
-from pirateface.fleet.store import Store
-from pirateface.magnet import _wait_download
+from pirateface import config, magnet
+from pirateface.magnet import StallClock, watch_download
 
 SIZE = 1000
 
@@ -47,25 +42,13 @@ class _Handle:
 _TI = SimpleNamespace(files=lambda: SimpleNamespace(file_size=lambda _i: SIZE), name=lambda: "t")
 
 
-def _plan(*names):
-    models = tuple(
-        PlanModel(
-            repo_id=f"org/{n}",
-            infohash=n * 40,
-            reason="test",
-            files=(PlanFile(path=f"{n}.bin", file_root="", size_bytes=10, seeders=0, leechers=0),),
-        )
-        for n in names
-    )
-    return Plan(budget_bytes=10**6, allocated_bytes=10 * len(names), evict=(), models=models)
-
-
 class CheckingIsNotStallTests(unittest.TestCase):
-    """#401: a hash check of files already on disk is not a stall; the manifest survives a mid-cycle restart."""
+    """#401: a hash check of files already on disk is not a stall."""
 
     def wait(self, h):
         with mock.patch.object(config, "STALL_TIMEOUT", 0.5):
-            _wait_download(h, _TI, [0], SIZE, min_rate_bps=1, min_rate_window=0.5, deadline_seconds=60)
+            for _ in watch_download(h, _TI, [0], SIZE, min_rate_bps=1, min_rate_window=0.5, deadline_seconds=60):
+                time.sleep(0.05)
 
     def test_long_check_is_not_a_stall(self):
         self.wait(_Handle(check_s=2))
@@ -74,14 +57,33 @@ class CheckingIsNotStallTests(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             self.wait(_Handle(check_s=0, never=True))
 
-    def test_manifest_saved_after_each_fetch(self):
-        plan = _plan("a", "b")
-        first = plan.models[0].files
-        with tempfile.TemporaryDirectory() as tmp:
-            fleet = Path(tmp)
-            fetch = mock.Mock(side_effect=[("a", first), KeyboardInterrupt])
-            with mock.patch.object(runner, "fetch_model", fetch), self.assertRaises(KeyboardInterrupt):
-                runner._apply(10**6, plan, fleet, Store(fleet), {})
-            again = Store(fleet)
-            again.load()
-            self.assertEqual([(e.infohash, e.path) for e in again.entries], [("a" * 40, "a.bin")])
+    def test_downloads_that_share_a_slow_connection_are_not_too_slow_but_a_trickle_is(self):
+        clock = mock.Mock(monotonic=mock.Mock(return_value=0.0))
+
+        def watch(rate, together):
+            """One look per second at a download of rate bytes per second; together: how many run in each second."""
+            clock.monotonic.return_value = 0.0
+            download = StallClock(0, min_rate_bps=20, min_rate_window=300)
+            for second, sharing in enumerate(together, 1):
+                clock.monotonic.return_value = float(second)
+                download.check(rate * second, False, sharing)
+
+        with mock.patch.object(magnet, "time", clock):
+            watch(6, [4] * 1000)
+            watch(6, [4] * 1000 + [1] * 60)  # the others are done: its slow start is not held against it at once
+            for rate, together in ((6, [1] * 400), (4, [4] * 400)):
+                with self.assertRaisesRegex(TimeoutError, "averaged"):
+                    watch(rate, together)
+
+    def test_downloads_that_share_a_connection_share_the_deadline(self):
+        clock = mock.Mock(monotonic=mock.Mock(return_value=0.0))
+        with mock.patch.object(magnet, "time", clock):
+            for sharing, last in ((1, 100), (4, 400)):
+                clock.monotonic.return_value = 0.0
+                download = StallClock(0, deadline_seconds=100)
+                for second in range(1, last + 1):
+                    clock.monotonic.return_value = float(second)
+                    download.check(second, False, sharing)
+                clock.monotonic.return_value = last + sharing + 1.0
+                with self.assertRaisesRegex(TimeoutError, "deadline"):
+                    download.check(last + 1, False, sharing)

@@ -47,6 +47,42 @@ def install():
         print(f"[pirateface] Pirate Face transport disabled: {e}", file=sys.stderr, flush=True)
 
 
+def _requests_in(raw_path, namespace):
+    """Yield (pattern, answer, repo_id, other captures) for each Hugging Face API path the request matches."""
+    for pattern, answer in (
+        (TREE, responses.tree),
+        (INFO, responses.info),
+        (RESOLVE, responses.resolve),
+    ):
+        m = pattern.fullmatch(raw_path)
+        if not m or (namespace is not None and m[1].split("/")[0].lower() != namespace):
+            continue
+        # Match on the raw path so a / inside a revision (refs/pr/1 arrives as refs%2Fpr%2F1) stays
+        # one segment, then unquote the captures.
+        yield pattern, answer, urllib.parse.unquote(m[1]), [urllib.parse.unquote(g) if g else g for g in m.groups()[1:]]
+
+
+def _look_up(find, repo):
+    """What find has for the repo; None when the site is down or its answer cannot be read."""
+    try:
+        return find(repo)
+    except api.Unreachable:
+        return None
+    except api.Unreadable:
+        # The site answered and we could not read it: say so once, then ask Hugging Face.
+        report_unreadable(repo, "asking Hugging Face")
+        return None
+
+
+def _note_stand_in(repo, found):
+    """Say once per repo that Pirate Face answers because Hugging Face did not."""
+    if ui.once(("hf did not answer", repo)):
+        ui.note(
+            "hf",
+            f"{repo}  Hugging Face did not answer: commit {found['commit'][:12]} and its files from {found['trust']}",
+        )
+
+
 def _wrap(http):
     import httpx2
     from huggingface_hub import constants
@@ -81,38 +117,18 @@ def _wrap(http):
             return response
 
         def _answer(self, request, raw_path, find, namespace=None):
-            for pattern, answer in (
-                (TREE, responses.tree),
-                (INFO, responses.info),
-                (RESOLVE, responses.resolve),
-            ):
-                m = pattern.fullmatch(raw_path)
-                if not m or (namespace is not None and m[1].split("/")[0].lower() != namespace):
+            for pattern, answer, repo, rest in _requests_in(raw_path, namespace):
+                found = _look_up(find, repo)
+                if not found:
                     continue
-                # Match on the raw path so a / inside a revision (refs/pr/1 arrives as refs%2Fpr%2F1) stays
-                # one segment, then unquote the captures.
-                repo = urllib.parse.unquote(m[1])
-                rest = [urllib.parse.unquote(g) if g else g for g in m.groups()[1:]]
-                try:
-                    found = find(repo)
-                except api.Unreachable:
-                    continue
-                except api.Unreadable:
-                    # The site answered and we could not read it: say so once, then ask Hugging Face.
-                    report_unreadable(repo, "asking Hugging Face")
-                    continue
-                if found:
-                    if find is listing and ui.once(("hf did not answer", repo)):
-                        ui.note(
-                            "hf",
-                            f"{repo}  Hugging Face did not answer: commit {found['commit'][:12]} and its files from {found['trust']}",
-                        )
-                    status, headers, body = answer(found, request.method, *rest)
-                    if pattern is RESOLVE and status < 400:
-                        ANSWERED[(repo, rest[1])] = found
-                    if body is None:
-                        return httpx2.Response(status, headers=headers, request=request)
-                    return httpx2.Response(status, headers=headers, json=body, request=request)
+                if find is listing:
+                    _note_stand_in(repo, found)
+                status, headers, body = answer(found, request.method, *rest)
+                if pattern is RESOLVE and status < 400:
+                    ANSWERED[(repo, rest[1])] = found
+                if body is None:
+                    return httpx2.Response(status, headers=headers, request=request)
+                return httpx2.Response(status, headers=headers, json=body, request=request)
             return None
 
         def close(self):

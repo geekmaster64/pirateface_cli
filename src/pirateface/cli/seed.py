@@ -1,7 +1,7 @@
 import argparse
 import sys
 
-from pirateface.cli.arguments import _dual_seed_limit, _hashing_threads, _max_ram_gb
+from pirateface.cli.arguments import _dual_seed_limit, _hashing_threads, _max_ram_gb, _nonempty
 from pirateface.cli.smart_seed import _add_smart_seed_options
 
 
@@ -15,6 +15,7 @@ def register(sub):
         "\n"
         "--budget SIZE activates Smart Seeding instead: the swarm downloads and seeds the most-needed model files,\n"
         "into a dedicated folder (the same command as pf smart-seed --budget SIZE).\n"
+        "--build alone builds queued models and submits them, and keeps nothing on disk.\n"
         "\n"
         "A bare infohash is seeded over the DHT only; a magnet also uses its own trackers and web seeds. The Pirate "
         "Face tracker only serves listed models, so it adds no peers and this does not count toward your contribution. "
@@ -22,14 +23,24 @@ def register(sub):
         "writes any missing pieces.",
     )
     model = s.add_argument_group("model")
-    model.add_argument("repo_id", nargs="?", help="Hugging Face id, author/model, or a magnet:? URI or infohash")
+    model.add_argument(
+        "repo_id", nargs="?", type=_nonempty, help="Hugging Face id, author/model, or a magnet:? URI or infohash"
+    )
     model.add_argument(
         "folder",
         nargs="?",
+        type=_nonempty,
         help="the model's files (default: the Hugging Face cache, downloading if needed); for a magnet or infohash, "
         "the folder that holds the torrent's top folder",
     )
-    model.add_argument("--revision", help="commit the files came from (default: Hugging Face's, when the hashes match)")
+    model.add_argument(
+        "--revision", type=_nonempty, help="commit the files came from (default: looked up on Hugging Face)"
+    )
+    model.add_argument(
+        "--include-key-files",
+        action="store_true",
+        help="also pack files whose names suggest private keys or passwords, such as id_ed25519 or .p12",
+    )
     model.add_argument(
         "--accept-terms",
         metavar="TERMS_ID",
@@ -53,6 +64,7 @@ def register(sub):
     )
     model.add_argument(
         "--comfyui",
+        type=_nonempty,
         metavar="DIR",
         help="also hash weight files under a ComfyUI models folder and match them by content hash "
         "(implies --from-cache)",
@@ -114,30 +126,43 @@ def register(sub):
         "--update-trackers", action="store_true", help="add your seeding tracker to torrents already seeding"
     )
     smart_seed = s.add_argument_group("smart seeding", "pledge a disk budget; the swarm downloads and seeds")
-    _add_smart_seed_options(smart_seed, budget_required=False)
+    _add_smart_seed_options(smart_seed)
     s.add_argument("-y", "--yes", action="store_true", help="skip every prompt; only on the user's explicit OK")
 
 
 def run(args):
-    if args.budget is not None:
+    if args.budget is not None or args.build:
         if args.repo_id or args.folder:
-            sys.exit("error: --budget activates Smart Seeding; do not pass a model repo or folder")
+            sys.exit("error: --budget and --build activate Smart Seeding; do not pass a model repo or folder")
+        modes = {
+            "--hf-cache": args.hf_cache,
+            "--from-cache": args.from_cache,
+            "--comfyui": args.comfyui,
+            "--update-per-file": args.update_per_file,
+            "--upgrade": args.upgrade,
+            "--dual-seed": args.dual_seed,
+            "--update-trackers": args.update_trackers,
+            "--dry-run": args.dry_run,  # a preview must not build and submit
+        }
+        if chosen := " and ".join(flag for flag, given in modes.items() if given):
+            sys.exit(f"error: {chosen} can't be combined with --budget or --build")
         args.cmd = "smart-seed"
         from pirateface.cli import smart_seed
 
         return smart_seed.run(args)
     if (
         args.dir is not None
-        or args.build
         or args.max_size is not None
         or args.max_down is not None
         or args.max_up is not None
         or args.unrecorded is not None
         or args.stats_dir is not None
+        or args.connections is not None
+        or args.client is not None
     ):
         sys.exit(
-            "error: --build, --dir, --max-down, --max-size, --max-up, --stats-dir and --unrecorded require --budget: "
-            "pf seed --budget SIZE activates Smart Seeding"
+            "error: --client, --connections, --dir, --max-down, --max-size, --max-up, --stats-dir and "
+            "--unrecorded require --budget or --build: pf seed --budget SIZE activates Smart Seeding"
         )
     from pirateface.seed import command
 

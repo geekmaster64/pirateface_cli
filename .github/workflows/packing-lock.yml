@@ -1,0 +1,57 @@
+name: Packing lock
+
+# How pf packs a torrent decides its infohash, so a published packing version never changes.
+# The cases and the script come from the base branch: a pull request that changes the code and the expected values
+# together still fails. packing-guard.yml keeps a pull request from switching this workflow off.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited] # edited: the base branch can change
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+env:
+  UV_PYTHON: "3.13"
+
+jobs:
+  packing-lock:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: The code to check
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: new
+          persist-credentials: false
+      - name: The published cases, from before this change
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha || github.event.before }}
+          path: base
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - run: uv sync --frozen --no-dev --directory new
+      - name: pf packs the published cases as before
+        run: |
+          lock=base/tests/packing
+          # Only the change that adds the lock has no lock in its base.
+          [ -d "$lock" ] || lock=new/tests/packing
+          python3 -I "$lock/lock.py" check --pf new/.venv/bin/pf
+      - name: No published version is edited
+        if: ${{ !cancelled() }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PULL: ${{ github.event.pull_request.number }}
+          PUSH: ${{ github.event.before }}...${{ github.event.after }}
+        run: |
+          lock=base/tests/packing
+          [ -d "$lock" ] || lock=new/tests/packing
+          if [ -n "$PULL" ]; then
+            python3 -I "$lock/lock.py" frozen --checkout new --pull "$PULL"
+          else
+            python3 -I "$lock/lock.py" frozen --checkout new --push "$PUSH"
+          fi

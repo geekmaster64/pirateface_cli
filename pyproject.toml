@@ -1,6 +1,6 @@
 [project]
 name = "pirateface"
-version = "0.3.8"
+version = "0.3.22"
 description = "Download Hugging Face models over BitTorrent from Pirate Face seeders. No code changes."
 readme = "README.md"
 license = "MIT"
@@ -41,6 +41,7 @@ packages = ["src/pirateface"]
 
 [dependency-groups]
 dev = [
+    "pytest-xdist>=3",
     "ruff>=0.6",
     "vulture>=2.16",
 ]
@@ -52,6 +53,11 @@ line-length = 120
 extend-select = ["B", "I", "UP", "SIM", "PTH", "RUF"]
 # Broad excepts are deliberate: any failure falls back to Hugging Face.
 ignore = ["BLE001"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# Most of the time goes into waiting for downloads and timers, so more processes than cores help.
+addopts = "-n 16 --dist worksteal --durations 10"
 
 [tool.vulture]
 paths = ["src", "vulture_whitelist.py"]

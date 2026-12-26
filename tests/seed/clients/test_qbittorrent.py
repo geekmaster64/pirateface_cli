@@ -32,7 +32,7 @@ def _sample_torrent():
     root = pathlib.Path(tmp.name) / "acme-model"
     (root / "UD-Q8_K_XL").mkdir(parents=True)
     (root / "UD-Q8_K_XL" / "part-00001.gguf").write_bytes(b"A" * 3000)
-    data, v1, v2 = hybrid.build(root, TRACKERS)
+    data, v1, v2 = hybrid.build(root, TRACKERS, ["UD-Q8_K_XL/part-00001.gguf"])
     _KEEP.append(tmp)
     return data, v1, v2
 
@@ -194,6 +194,19 @@ class _Server:
         self.thread.join(timeout=2)
 
 
+class _Clock:
+    """Stands in for the client's time module: only its own sleeps pass, so a slow machine cannot use up a limit."""
+
+    def __init__(self):
+        self.now = 0.0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
 class _Case(unittest.TestCase):
     def drive(self, stub, save_dir="/seeds/dest", timeout=0.5):
         with _Server(stub):
@@ -339,7 +352,7 @@ class OwnTorrent(_Case):
 
             with (
                 mock.patch.object(qbt, "find_by_hash", side_effect=advancing_find),
-                mock.patch("pirateface.seed.clients.qbittorrent.time.sleep"),
+                mock.patch("pirateface.seed.clients.qbittorrent.time", _Clock()),
             ):
                 status = qbt.add_paused_and_recheck(DATA, pathlib.Path("/seeds/dest"), V1, timeout=5)
         self.assertEqual(status, RecheckStatus.SEEDING)
@@ -365,7 +378,7 @@ class OwnTorrent(_Case):
 
         stub = _Stub(add="json", recheck_complete=False, on_info=advance_after_recheck)
         stub.handle_recheck = lambda body, send: (stub.calls.append("torrents/recheck"), send(200, b"Ok."))[1]
-        with mock.patch("pirateface.seed.clients.qbittorrent.time.sleep"):
+        with mock.patch("pirateface.seed.clients.qbittorrent.time", _Clock()):
             status = self.drive(stub, save_dir="/seeds/dest", timeout=5)
         self.assertEqual(status, RecheckStatus.SEEDING)
         self.assertEqual(stub.deleted, [])
@@ -388,9 +401,11 @@ class OwnTorrent(_Case):
 
         stub_fail = _Stub(add="json", recheck_complete=False, on_info=advance_fail)
         stub_fail.handle_recheck = lambda body, send: (stub_fail.calls.append("torrents/recheck"), send(200, b"Ok."))[1]
-        with mock.patch("pirateface.seed.clients.qbittorrent.time.sleep"):
+        clock = _Clock()
+        with mock.patch("pirateface.seed.clients.qbittorrent.time", clock):
             status_fail = self.drive(stub_fail, save_dir="/seeds/dest", timeout=5)
         self.assertEqual(status_fail, RecheckStatus.INCOMPLETE)
+        self.assertLess(clock.now, 5)  # it did not wait for the limit
         self.assertEqual(len(stub_fail.deleted), 1)
         self.assertNotIn("torrents/start", stub_fail.calls)
 
@@ -457,6 +472,7 @@ class CommandPath(unittest.TestCase):
             mock.patch.object(command.package, "seeds_folder", return_value="acme--model"),
             mock.patch.object(command.package, "link_existing", return_value=link),
             mock.patch.object(command.package, "clear_links", side_effect=clear),
+            mock.patch.object(QBittorrent, "_RECHECK_START_GRACE", 0.01),
             contextlib.redirect_stdout(io.StringIO()) as out,
         ):
             command.seed_listed("acme/model", pathlib.Path(tmp) / "src", "pfct_" + "0" * 32)

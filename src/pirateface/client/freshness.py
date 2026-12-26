@@ -41,17 +41,12 @@ def differences(torrent_files, entry, infohash, revision, listed):
             continue  # never packed, so never a difference
         if path not in torrent_files:
             if not partial:
-                lines.append(f"{_shown(path)}  not in the torrent")
+                lines.append(f"{ui.printable(path)}  not in the torrent")
         elif torrent_files[path] != size:
-            lines.append(f"{_shown(path)}  {torrent_files[path]:,} B in the torrent, {size:,} B listed")
+            lines.append(f"{ui.printable(path)}  {torrent_files[path]:,} B in the torrent, {size:,} B listed")
         elif sha256 and manifest.get(path) and manifest[path].lower() != sha256.lower():
-            lines.append(f"{_shown(path)}  same size, different sha256")
+            lines.append(f"{ui.printable(path)}  same size, different sha256")
     return lines
-
-
-def _shown(text):
-    """The site's text as one printable line: it goes to a terminal."""
-    return text if text.isprintable() else repr(text)
 
 
 def warn_if_stale(repo_id, torrent_files, infohash, entry):
@@ -73,12 +68,16 @@ def warn_if_stale(repo_id, torrent_files, infohash, entry):
             return
         if newer:
             header = (
-                f"{repo_id}  the torrent holds revision {_shown(torrent_revision[:12])}, "
-                f"and Hugging Face has a newer one, {_shown(newer[:12])}"
+                f"{repo_id}  the torrent holds revision {ui.printable(torrent_revision[:12])}, "
+                f"and Hugging Face has a newer one, {ui.printable(newer[:12])}"
             )
         else:
-            built = f" (Pirate Face records the torrent at {_shown(built[:12])})" if built and built != revision else ""
-            header = f"{repo_id}  the torrent differs from listed revision {_shown(revision[:12])}{built}"
+            built = (
+                f" (Pirate Face records the torrent at {ui.printable(built[:12])})"
+                if built and built != revision
+                else ""
+            )
+            header = f"{repo_id}  the torrent differs from listed revision {ui.printable(revision[:12])}{built}"
         rows = [("stale", header)]
         rows += [("", line) for line in lines[:SHOWN]]
         if len(lines) > SHOWN:

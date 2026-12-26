@@ -8,6 +8,7 @@ import sys
 
 import libtorrent as lt
 
+from pirateface import ui
 from pirateface._internal.atomic import write_bytes
 from pirateface.client import alerts
 from pirateface.fleet.store import RESUME_DIR, is_resume_data, torrent_dir
@@ -22,10 +23,14 @@ def expect(fleet_dir, infohash, ti):
     _expected[fleet_dir, infohash] = _snapshot(fleet_dir, infohash, ti)
 
 
+def forget(fleet_dir, infohash):
+    """Drop the record of a torrent whose check began before it was taken."""
+    _expected.pop((fleet_dir, infohash), None)
+
+
 def expect_fetched(fleet_dir, infohash, ti):
-    """After a fetch, whole or not, record the files it created. A file that was there before keeps its old record:
-    if it differs now, the fetch may have completed it or something else changed it, so the next start checks the
-    torrent."""
+    """After a fetch, record the files it created. A file that was there before keeps its old record: if it differs
+    now, the fetch may have completed it or something else changed it, so the next start checks the torrent."""
     old = _expected.get((fleet_dir, infohash))
     if old is not None:
         now = _snapshot(fleet_dir, infohash, ti)
@@ -37,25 +42,34 @@ def expect_fetched(fleet_dir, infohash, ti):
 def save_resume(fleet_dir, held, handles):
     """Write resume data for every complete held torrent whose files did not change since they were checked."""
     infohashes = {entry.infohash for entry in held.entries if not entry.partial} & handles.keys()
-    saved = 0
+    saved, failures = 0, []
     for infohash in infohashes:
         try:
             saved += _save_one(fleet_dir, infohash, handles[infohash])
         except Exception as e:
-            print(f"[pirateface] smart-seed: no resume data for {infohash}: {e}", file=sys.stderr)
-    if infohashes:
+            failures.append(f"[pirateface] smart-seed: no resume data for {infohash}: {e}")
+
+    def report():
+        for line in failures:
+            print(line, file=sys.stderr)
         print(
             f"[pirateface] smart-seed: saved resume data for {saved} of {len(infohashes)} held torrents; "
-            "the next start checks any others"
+            "the next start checks any others",
+            flush=True,
         )
+
+    if infohashes:
+        ui.briefly(report)
     return saved
 
 
 def _save_one(fleet_dir, infohash, handle):
-    files, ti = _expected.get((fleet_dir, infohash)), handle.torrent_file()
-    if files is None or handle.status().state not in _COMPLETE:
-        return False
-    blob = alerts.resume_data(handle, flags=int(lt.save_resume_flags_t.flush_disk_cache))
+    files = _expected.get((fleet_dir, infohash))
+    with handle.lock:  # hash_trees may be saving resume data of the same torrent, to add it again
+        if files is None or handle.status().state not in _COMPLETE:
+            return False
+        ti = handle.torrent_file()
+        blob = alerts.resume_data(handle, flags=int(lt.save_resume_flags_t.flush_disk_cache))
     if not blob or _snapshot(fleet_dir, infohash, ti) != files:
         return False
     data = json.dumps(files).encode() + b"\n" + blob
@@ -64,6 +78,16 @@ def _save_one(fleet_dir, infohash, handle):
     # 0600: the trackers can include this account's own announce URL.
     write_bytes(_path(fleet_dir, infohash), data, mode=0o600)
     return True
+
+
+def prepare(atp, fleet_dir, infohash):
+    """(the params to add a held torrent with, whether saved resume data spares its files the check)."""
+    if atp.ti is None:
+        return atp, False
+    if resumed := attach_resume(atp, fleet_dir, infohash):
+        return resumed, True
+    expect(fleet_dir, infohash, atp.ti)
+    return atp, False
 
 
 def attach_resume(atp, fleet_dir, infohash):

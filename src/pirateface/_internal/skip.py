@@ -1,20 +1,19 @@
-"""The paths pf leaves out of a .torrent: hidden paths, __pycache__ trees, SSH keys, certificate and
-credential files, and partial-download artifacts.
+"""The paths pf leaves out of a .torrent: hidden paths, __pycache__ trees, id_rsa keys and partial-download artifacts.
 
 The regex is the single source of truth for what a torrent may list: package.py stages with it, and the work lane
 excludes the same paths before hashing. Pure path logic; nothing else."""
 
 import re
 
-SKIP = re.compile(
-    r"(^|/)(\.|__pycache__/|id_(rsa|dsa|ecdsa|ed25519)(?:[-_]sk)?)|\.(pem|key|ppk|p12|pfx|kdbx|incomplete|lock|part)$",
-    re.IGNORECASE,
-)
+SKIP = re.compile(r"(^|/)(\.|__pycache__/|id_rsa)|\.(pem|key|incomplete|lock|part)$")
+
+# Names that often hold a private key or passwords. This never changes what a torrent lists: pf only stops and asks.
+KEY_FILES = re.compile(r"(^|/)id_(rsa|dsa|ecdsa|ed25519)|\.(pem|key|ppk|p12|pfx|kdbx)$", re.IGNORECASE)
 
 
 def is_skipped_path(rel):
     """True when rel (a POSIX path relative to the folder root) is left out of the torrent: hidden paths,
-    __pycache__ trees, SSH keys, certificate and credential files, and partial-download artifacts."""
+    __pycache__ trees, id_rsa keys and partial-download artifacts."""
     return bool(SKIP.search(rel))
 
 

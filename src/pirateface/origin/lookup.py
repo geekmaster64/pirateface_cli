@@ -10,6 +10,7 @@ from pirateface._internal.http import NO_REDIRECTS, request_json
 from pirateface.config import API
 
 MAX_HASHES_PER_CALL = 200  # the site's documented cap
+MAX_LINE_BYTES = 1_048_576  # cap a single JSONL line to bound memory
 _SHA256 = re.compile(r"[0-9a-fA-F]{64}")
 
 
@@ -17,17 +18,35 @@ def base():
     return (os.environ.get("PF_API_BASE") or API).rstrip("/")
 
 
-def load_index(path):
-    """{sha256: [row, ...]} from a trust-index.jsonl.gz; unreadable lines are skipped with a note."""
+def _drain_line(fh):
+    """Discard the rest of an oversized line in bounded chunks until newline or EOF."""
+    while True:
+        chunk = fh.readline(65_536)
+        if not chunk or chunk.endswith(b"\n"):
+            return
+
+
+def load_index(path, *, wanted=None, max_line_bytes=MAX_LINE_BYTES):
+    """{sha256: [row, ...]} from a trust-index.jsonl.gz; unreadable or oversized lines are skipped with a note."""
     rows = {}
-    with gzip.open(path, "rt", encoding="utf-8") as fh:
-        for lineno, line in enumerate(fh, 1):
-            line = line.strip()
+    wanted_lower = {h.lower() for h in wanted} if wanted is not None else None
+    with gzip.open(path, "rb") as fh:
+        lineno = 0
+        while True:
+            raw = fh.readline(max_line_bytes + 1)
+            if not raw:
+                break
+            lineno += 1
+            if len(raw) > max_line_bytes and not raw.endswith(b"\n"):
+                _drain_line(fh)
+                print(f"warning: {path} line {lineno}: line exceeds {max_line_bytes} bytes", file=sys.stderr)
+                continue
+            line = raw.strip()
             if not line:
                 continue
             try:
-                obj = json.loads(line)
-            except ValueError as e:
+                obj = json.loads(line.decode("utf-8"))
+            except (ValueError, RecursionError) as e:
                 print(f"warning: {path} line {lineno}: {e}", file=sys.stderr)
                 continue
             if not isinstance(obj, dict):
@@ -35,7 +54,10 @@ def load_index(path):
             digest = obj.get("sha256")
             if not isinstance(digest, str) or not _SHA256.fullmatch(digest):
                 continue
-            rows.setdefault(digest.lower(), []).append(obj)
+            key = digest.lower()
+            if wanted_lower is not None and key not in wanted_lower:
+                continue
+            rows.setdefault(key, []).append(obj)
     return rows
 
 

@@ -10,10 +10,17 @@ CONFIG = os.environ.get("APPDATA") if os.name == "nt" else os.environ.get("XDG_C
 KEY_FILE = Path(CONFIG or Path.home() / ".config") / "pirateface" / "key"
 
 
+def env_key():
+    """The stripped PIRATEFACE_KEY environment variable, or None when unset or blank."""
+    return (os.environ.get("PIRATEFACE_KEY") or "").strip() or None
+
+
 def read_key():
     """The saved account key, or None. Never prompts."""
+    if env := env_key():
+        return env
     try:
-        key = os.environ.get("PIRATEFACE_KEY") or (KEY_FILE.read_text().strip() if KEY_FILE.exists() else "")
-    except OSError:
+        key = KEY_FILE.read_text(encoding="utf-8").strip() if KEY_FILE.exists() else ""
+    except (OSError, UnicodeDecodeError):
         return None
     return key or None

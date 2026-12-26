@@ -11,6 +11,7 @@ import libtorrent as lt
 from pirateface import ui
 from pirateface.client import api, freshness, torrent
 from pirateface.client.torrent import handle, meta, state
+from tests.fleet.local_site import listening_session
 
 OLD = "a" * 40
 NEW = "b" * 40
@@ -188,10 +189,21 @@ class InTheBackground(unittest.TestCase):
         ti = lt.torrent_info(data)
         v1 = str(ti.info_hashes().v1)
         cache = Path(tmp.name) / "cache"
+        self.cache = cache
+        self.v1 = v1
         (cache / "torrents").mkdir(parents=True)
         (cache / "torrents" / f"{v1}.torrent").write_bytes(data)  # the .torrent the site would send
+
+        def cleanup_staging():
+            try:
+                from pirateface.client.torrent import staging
+            except ImportError:
+                return
+            staging.cleanup(cache)
+
+        self.addCleanup(cleanup_staging)
         found = api.SiteAnswer(api.Status.FOUND, entry(OLD) | {"magnet": lt.make_magnet_uri(ti), "infohash": v1})
-        self.session = lt.session(
+        self.session = listening_session(
             {
                 "listen_interfaces": "127.0.0.1:0",
                 "enable_dht": False,
@@ -250,6 +262,21 @@ class InTheBackground(unittest.TestCase):
         self.assertEqual(rows[0][0], "stale")
         self.assertIn(f"listed revision {NEW[:12]} (Pirate Face records the torrent at {OLD[:12]})", rows[0][1])
         self.assertIn(("", "generation_config.json  not in the torrent"), rows)
+
+    def test_handle_stages_downloads_under_process_dir(self):
+        with (
+            mock.patch.object(api, "current_files", return_value=None),
+            mock.patch.object(ui, "notes") as notes,
+        ):
+            torrent.swarm_files("org/model")
+            freshness._wait_for_checks(10)
+        notes.assert_not_called()
+        with state._lock:
+            h = state._handles["org/model"]
+        save_path = Path(h.status().save_path)
+        self.assertEqual(save_path.name, self.v1)
+        self.assertEqual(save_path.parent.parent, self.cache.resolve() / "downloads")
+        self.assertRegex(save_path.parent.name, r"^stage-[0-9a-f]{32}$", f"staged under {save_path}")
 
     def test_a_check_that_raises_prints_nothing(self):
         with (

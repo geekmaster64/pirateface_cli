@@ -4,12 +4,14 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch: # all four test jobs on a branch, for a pull request that changes Windows code
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  # A new push to a pull request replaces its older run. Every push to main is tested to the end.
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: true
 
 env:
@@ -39,11 +41,10 @@ jobs:
     strategy:
       # Both platforms report: one red job must not hide the other.
       fail-fast: false
-      # Every Python pyproject.toml allows (>=3.12,<3.14). The local dev interpreter in .python-version
-      # is 3.12, so 3.13 alone left the version most contributors run untested.
+      # Pull requests: one job. Main and runs by hand: both platforms and every Python pyproject.toml allows.
       matrix:
-        os: [ubuntu-latest, windows-latest]
-        python: ["3.12", "3.13"]
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest", "windows-latest"]') }}
+        python: ${{ fromJSON(github.event_name == 'pull_request' && '["3.13"]' || '["3.12", "3.13"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -51,7 +52,8 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
       # No network and no cache: every case builds a temporary shards directory in a temp dir.
-      - run: uv run --frozen --python ${{ matrix.python }} python -m unittest discover -v
+      # One process on Windows: several keep the disk so busy that downloads in the tests time out.
+      - run: uv run --frozen --python ${{ matrix.python }} ${{ runner.os == 'Windows' && 'python -m unittest discover -v' || 'pytest -v' }}
 
   build:
     runs-on: ubuntu-latest

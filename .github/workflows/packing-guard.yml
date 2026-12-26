@@ -1,0 +1,30 @@
+name: Packing guard
+
+# Protects the packing lock against the pull request it checks. pull_request runs the workflows of the pull request, so
+# a pull request could edit packing-lock.yml and pass. pull_request_target runs this file from the repository instead.
+# This job never checks out or runs anything from the pull request: it asks GitHub which files changed, and reads
+# only that answer. Do not add a checkout of the pull request here.
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, edited] # edited: the base branch can change
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  packing-guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: The lock, from the default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - name: No published version and no part of the lock is edited
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PULL: ${{ github.event.pull_request.number }}
+        run: python3 -I tests/packing/lock.py frozen --pull "$PULL"

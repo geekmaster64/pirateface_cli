@@ -105,13 +105,19 @@ def resolve(args):
     print(f"{repo}: {WARNING}")
     for e in listed:
         print()
+        published = None
+        if "at" in e:
+            try:
+                published = time.strftime("%Y-%m-%d %H:%M", time.localtime(e["at"]))
+            except (OverflowError, OSError, ValueError):
+                published = None
         ui.aligned(
             [
-                ("name", e.get("n")),
+                ("name", ui.printable(e["n"]) if e.get("n") else None),
                 ("size", ui._mb(e["sz"]) if "sz" in e else None),
                 ("files", e.get("f")),
-                ("published", time.strftime("%Y-%m-%d %H:%M", time.localtime(e["at"])) if "at" in e else None),
-                ("note", e.get("note")),
+                ("published", published),
+                ("note", ui.printable(e["note"]) if e.get("note") else None),
                 ("magnet", e["magnet"]),
             ]
         )

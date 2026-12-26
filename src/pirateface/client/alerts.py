@@ -18,6 +18,8 @@ _flush_done = {}
 _resume = {}  # infohash -> bencoded resume data captured from the alert pump
 _resume_cv = threading.Condition()
 
+_hash_requests = 0  # sent by the whole session, as of its last statistics
+
 _NOISY = ("PIECE", "HAVE", "REQUEST", "picker", "ALLOWED_FAST", "dht", "portmap", "stats", "block")
 
 # BEP 44 mutable items (pf keep), keyed by (public key, salt). The pump keeps the highest seq a get has seen.
@@ -25,6 +27,8 @@ _dht = threading.Condition()
 _dht_ready = False
 _dht_items = {}  # (public key, salt) -> (seq, item, authoritative)
 _dht_puts = {}  # (public key, salt) -> (seq, nodes stored)
+
+LISTEN_RETRIES = 200  # programs hold ports in blocks of a hundred, and each retry gets the next port or so
 
 _pump_stop = threading.Event()
 _pump_thread = None
@@ -48,9 +52,17 @@ def stop_pump(timeout=3):
 
 def _pump(session, debug):
     """The only reader of libtorrent's alerts."""
+    global _hash_requests
+    retries = 0
     while not _pump_stop.is_set():
         session.wait_for_alert(500)
-        for a in session.pop_alerts():
+        popped = session.pop_alerts()
+        # Windows picks a free TCP port, but another program can have the UDP port of that number to itself. libtorrent
+        # then gives up on the address, and no peer can be reached from it: open what is missing on another port.
+        if retries < LISTEN_RETRIES and any(isinstance(a, lt.listen_failed_alert) for a in popped):
+            retries += 1
+            session.reopen_network_sockets(0)
+        for a in popped:
             if isinstance(a, lt.cache_flushed_alert):
                 with _flush:
                     key = _key(a.handle)
@@ -60,6 +72,8 @@ def _pump(session, debug):
                 with _resume_cv:
                     _resume[_key(a.handle)] = lt.bencode(a.resume_data)
                     _resume_cv.notify_all()
+            if isinstance(a, lt.session_stats_alert):
+                _hash_requests = a.values["ses.num_outgoing_hash_request"]
             if isinstance(a, (lt.dht_bootstrap_alert, lt.dht_mutable_item_alert, lt.dht_put_alert)):
                 _dht_alert(a)
             if debug:
@@ -96,6 +110,12 @@ def resume_data(h, timeout=10, flags=0):
         if not _resume_cv.wait_for(lambda: key in _resume, timeout):
             return None
         return _resume.pop(key)
+
+
+def hash_requests(session):
+    """How often peers were asked for hashes, as of the last call."""
+    session.post_session_stats()
+    return _hash_requests
 
 
 def _dht_alert(a):

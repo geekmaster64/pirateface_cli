@@ -1,5 +1,4 @@
-import os
-
+from pirateface._internal.key import env_key
 from pirateface.client import api
 from pirateface.config import API
 from pirateface.seed import user
@@ -42,7 +41,7 @@ def confirm_and_post(repo, src, key, body, lic, paths, out, torrent_path, proof=
             print(f"Then run `pf seed {repo} {src}` to seed the listed torrent with these files.")
             return
     elif code == 401:
-        if not os.environ.get("PIRATEFACE_KEY"):
+        if not env_key():
             user.KEY_FILE.unlink(missing_ok=True)  # an env-var key may not be the one saved on disk
         raise SeedError(f"key rejected. Get a new one at {API}/settings and rerun")
     elif code == 429:

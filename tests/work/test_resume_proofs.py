@@ -13,7 +13,7 @@ from unittest.mock import Mock, patch
 from pirateface import ui
 from pirateface.seed import hybrid, proofs
 from pirateface.seed.hybrid import BLOCK
-from pirateface.work import build, checkpoint, source
+from pirateface.work import build, checkpoint, hf_file
 from pirateface.work.errors import WorkUnreachable
 from pirateface.work.renewal import Lease
 
@@ -44,15 +44,10 @@ class ResumeProofs(unittest.TestCase):
         # a spans 3 pieces: 16 + 16 + 5 blocks, with the final block partial.
         self.assertEqual(hybrid.ceil_blocks(len(self.data["a"])), 37)
         self.trackers = [TRACKER]
-        self.open = self.enterContext(patch.object(source, "_open", side_effect=self.response))
+        self.open = self.enterContext(patch.object(hf_file, "Download", side_effect=self.response))
 
-    def response(self, url, headers, path, start, end, timeout, pause):
-        data = self.data[path]
-        chunk = io.BytesIO(data[start : end + 1])
-        chunk.status = 206
-        chunk.headers = {"Content-Range": f"bytes {start}-{min(end, len(data) - 1)}/{len(data)}"}
-        chunk.geturl = lambda: url
-        return chunk, len(data)
+    def response(self, url, headers, path, offset, size, connections):
+        yield self.data[path][offset:]
 
     def run_build(self, lane, *, blocks=True, saved=None):
         lease = Lease("key", "job", self.total)
@@ -66,10 +61,10 @@ class ResumeProofs(unittest.TestCase):
     def interrupt(self, lane, *, blocks=True):
         """Save a real checkpoint with done files a and b, failing on the remaining file c."""
 
-        def fail_c(url, headers, path, start, end, timeout, pause):
+        def fail_c(url, headers, path, offset, size, connections):
             if path == "c":
                 raise WorkUnreachable("offline")
-            return self.response(url, headers, path, start, end, timeout, pause)
+            return self.response(url, headers, path, offset, size, connections)
 
         self.open.side_effect = fail_c
         try:
@@ -320,10 +315,10 @@ class ResumeProofs(unittest.TestCase):
         self.assertEqual(hybrid.piece_length(total), self.plen)
         self.data, self.job, self.total = boundary, job, total
 
-        def fail_r(url, headers, path, start, end, timeout, pause):
+        def fail_r(url, headers, path, offset, size, connections):
             if path == "r":
                 raise WorkUnreachable("offline")
-            return self.response(url, headers, path, start, end, timeout, pause)
+            return self.response(url, headers, path, offset, size, connections)
 
         for index, use_proofs in enumerate((True, False)):
             with self.subTest(proofs=use_proofs):

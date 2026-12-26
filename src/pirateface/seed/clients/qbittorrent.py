@@ -1,6 +1,7 @@
 """qBittorrent (Web UI) torrent client."""
 
 import contextlib
+import http.client
 import http.cookiejar
 import json
 import os
@@ -21,6 +22,17 @@ from pirateface.seed.clients.common import (
     tracker_update_loop,
     warn_plain_http,
 )
+
+# Options > Advanced > Always announce ...
+ANNOUNCE_ALL = {
+    "announce_to_all_trackers": "to all trackers in a tier",
+    "announce_to_all_tiers": "to all tiers",
+}
+REFUSED = "qBittorrent refused the login: check QBT_USER and QBT_PASS"
+
+
+class NotJson(ConnectionError, ValueError):
+    """An answer that is not qBittorrent's, such as a proxy's error page."""
 
 
 def _field(boundary, name, *, filename=None, content_type=None):
@@ -62,26 +74,54 @@ class QBittorrent:
         )
         self.op.addheaders = [("Referer", self.base)]
         # No login needed when "Bypass authentication for clients on localhost" is on.
+        self.credentials = None  # kept only once they worked, so a refused password is sent once
+        self.refused = False
+        credentials = None
         if os.environ.get("QBT_USER"):
             warn_plain_http(self.base, "qBittorrent")
-            self.call("auth/login", {"username": os.environ["QBT_USER"], "password": os.environ.get("QBT_PASS", "")})
+            credentials = {"username": os.environ["QBT_USER"], "password": os.environ.get("QBT_PASS", "")}
         try:
+            if credentials:
+                self.call("auth/login", credentials)
             self.call("app/version")
         except urllib.error.HTTPError as e:
             # Whatever auth/login answers, a 403 on any API call means we are not authorized.
-            if e.code == 403:
-                raise LoginRefused("qBittorrent refused the login: check QBT_USER and QBT_PASS") from e
+            if e.code in (401, 403):
+                raise LoginRefused(REFUSED) from e
             raise
+        self.credentials = credentials
 
     def call(self, path, form=None, body=None, content_type=None, text=True, timeout=30):
+        """One Web API call. A 403 after a login is the session expiring (the Web UI's session timeout, an hour
+        by default, matters to a long-running pf smart-seed): log in again and retry once. When that is refused
+        (the password changed), LoginRefused, and no later call logs in: qBittorrent bans an address after a few
+        failed logins, which would lock the user out too."""
         if form is not None:
             body = urllib.parse.urlencode(form).encode()
+        try:
+            data = self._open(path, body, content_type, timeout)
+        except urllib.error.HTTPError as e:
+            if e.code != 403 or not self.credentials:
+                raise
+            if self.refused:
+                raise LoginRefused(REFUSED) from e
+            try:
+                self._open("auth/login", urllib.parse.urlencode(self.credentials).encode(), None, timeout)
+                data = self._open(path, body, content_type, timeout)
+            except urllib.error.HTTPError as again:
+                if again.code not in (401, 403):
+                    raise
+                self.refused = True
+                raise LoginRefused(REFUSED) from again
+        return data.decode() if text else data
+
+    def _open(self, path, body, content_type, timeout):
         req = _http_request(self.base + "/api/v2/" + path, data=body)
         if content_type:
             req.add_header("Content-Type", content_type)
         try:
             with self.op.open(req, timeout=timeout) as r:
-                data = r.read()
+                return r.read()
         except urllib.error.HTTPError as error:
             if 300 <= error.code < 400:
                 where = error.headers.get("Location") or "another host"
@@ -90,22 +130,29 @@ class QBittorrent:
                     "that redirects to it"
                 ) from error
             raise
-        return data.decode() if text else data
+        except http.client.HTTPException as error:  # stopped halfway through an answer: no OSError, unlike the rest
+            raise ConnectionError(f"qBittorrent broke off its answer: {error!r}") from error
+
+    def read(self, path, timeout=30):
+        """A Web API call that answers with JSON."""
+        answer = self.call(path, timeout=timeout)
+        try:
+            return json.loads(answer)
+        except ValueError as e:
+            raise NotJson(f"the answer to {path.partition('?')[0]} is not qBittorrent's; is a proxy in between?") from e
 
     def torrents(self, timeout=30):
-        return json.loads(self.call("torrents/info", timeout=timeout))
+        return self.read("torrents/info", timeout)
 
     def trackers(self, h, timeout=30):
-        return [
-            x["url"] for x in json.loads(self.call("torrents/trackers?hash=" + h, timeout=timeout)) if "://" in x["url"]
-        ]
+        return [x["url"] for x in self.read("torrents/trackers?hash=" + h, timeout) if "://" in x["url"]]
 
     def torrents_named(self, name):
         """(save folder, tracker URLs, file paths inside the torrent) of each torrent called name."""
         found = []
         for t in self.torrents():
             if t["name"] == name:
-                files = json.loads(self.call("torrents/files?hash=" + t["hash"]))
+                files = self.read("torrents/files?hash=" + t["hash"])
                 paths = [f["name"].removeprefix(name + "/") for f in files]
                 found.append((t["save_path"], self.trackers(t["hash"]), paths))
         return found
@@ -118,9 +165,18 @@ class QBittorrent:
         """The client's entry matching any infohash or torrent ID, or None."""
         # qBittorrent ids a hybrid or v2 torrent by its v2 hash cut to 40 digits; full hashes are in infohash_v1/_v2.
         ids = ("hash", "infohash_v1", "infohash_v2")
-        wanted = {str(infohash).casefold() for infohash in infohashes}
+        wanted = {h.casefold() for h in infohashes if isinstance(h, str) and h and h.strip("0")}
+        if not wanted:
+            return None
         return next(
-            (t for t in self.torrents() if wanted.intersection(str(t.get(k, "")).casefold() for k in ids)), None
+            (
+                t
+                for t in self.torrents()
+                if wanted.intersection(
+                    v.casefold() for k in ids if isinstance(v := t.get(k), str) and v and v.strip("0")
+                )
+            ),
+            None,
         )
 
     def has(self, infohash):
@@ -136,9 +192,7 @@ class QBittorrent:
         wanted = {str(i).casefold() for i in ids if str(i).strip("0")}
         if not wanted:
             return None
-        found = json.loads(
-            self.call("torrents/info?hashes=" + "|".join(urllib.parse.quote(i, safe="") for i in sorted(wanted)))
-        )
+        found = self.read("torrents/info?hashes=" + "|".join(urllib.parse.quote(i, safe="") for i in sorted(wanted)))
         return next(
             (
                 t
@@ -156,6 +210,15 @@ class QBittorrent:
             if error.code != 404:
                 raise
             self.call("torrents/resume", {"hashes": torrent_hash})
+
+    def stop(self, torrent_hash):
+        try:
+            self.call("torrents/stop", {"hashes": torrent_hash})
+        except urllib.error.HTTPError as error:
+            # torrents/stop replaced torrents/pause in qBittorrent 5.0 (WebAPI 2.11); 404 means the older build.
+            if error.code != 404:
+                raise
+            self.call("torrents/pause", {"hashes": torrent_hash})
 
     def revive(self, v1):
         """Recheck and resume a torrent left in missingFiles or error, e.g. after its files were relinked
@@ -185,6 +248,9 @@ class QBittorrent:
     def add_magnets(self, urls):
         """Add magnet links with qBittorrent's default save path. qBittorrent fetches each one's metadata from
         the swarm, then downloads and seeds it; trackers named in each magnet's `tr` are announced to."""
+        urls = list(urls)
+        if any(not isinstance(u, str) or any(ord(c) < 32 for c in u) for u in urls):
+            raise ValueError("magnet URL contains control characters or newlines")
         b = uuid.uuid4().hex
         body = _multipart_body(b, [(_field(b, "urls"), "\r\n".join(urls))])
         answer = self.call("torrents/add", body=body, content_type=f"multipart/form-data; boundary={b}").strip()
@@ -194,6 +260,8 @@ class QBittorrent:
     def add_magnet(self, magnet, save_dir):
         """Add one magnet with the given save path. qBittorrent fetches its metadata from the swarm and
         seeds it; trackers named in the magnet's `tr` are announced to, and none are added."""
+        if not isinstance(magnet, str) or any(ord(c) < 32 for c in magnet):
+            raise ValueError("magnet URL contains control characters or newlines")
         b = uuid.uuid4().hex
         fields = [
             (_field(b, "savepath"), f"{save_dir}\r\n"),
@@ -207,7 +275,8 @@ class QBittorrent:
         if answer == "Fails.":
             raise RuntimeError("qBittorrent did not take the magnet")
 
-    def add(self, data, save_dir, skip_checking=False, paused=None, stopped=None):
+    def add(self, data, save_dir, skip_checking=False, paused=None, stopped=None, options=None):
+        """Add a .torrent. options: more torrents/add form fields. Returns the ids qBittorrent names (5.2+), or []."""
         b = uuid.uuid4().hex
         fields = [(_field(b, "savepath"), f"{save_dir}\r\n")]
         if paused is not None:
@@ -216,6 +285,7 @@ class QBittorrent:
             fields.append((_field(b, "stopped"), f"{'true' if stopped else 'false'}\r\n"))
         if skip_checking:
             fields.append((_field(b, "skip_checking"), "true\r\n"))
+        fields.extend((_field(b, key), f"{value}\r\n") for key, value in (options or {}).items())
         fields.append(
             (
                 _field(b, "torrents", filename="model.torrent", content_type="application/x-bittorrent"),
@@ -335,27 +405,26 @@ class QBittorrent:
         self.ensure_announce_all()
         self.call("torrents/addTrackers", {"hash": h, "urls": url})
 
-    def ensure_announce_all(self):
-        """Announce to every tracker in every tier. qBittorrent's default stops at the first tracker that
-        answers, so a keyed tracker added after the site ones would never hear from it. This changes a
-        qBittorrent setting for every torrent, so it asks first (-y answers yes). True if it changed."""
+    def ensure_announce_all(self, settings=tuple(ANNOUNCE_ALL)):
+        """Announce to every tracker in every tier. qBittorrent can stop at the first tracker that answers, so a
+        keyed tracker added after the site ones would never hear from it. This changes a qBittorrent setting for every
+        torrent, so it asks first (-y answers yes). settings: the ones needed; a keyed tracker alone on its tier needs
+        only announce_to_all_tiers. True if it changed."""
         from pirateface.seed import user  # user imports this module
 
-        prefs = json.loads(self.call("app/preferences"))
-        if not (prefs.get("announce_to_all_trackers") and prefs.get("announce_to_all_tiers")):
-            print(
-                "    qBittorrent announces to the first tracker that answers, so your seeding tracker would not\n"
-                "    hear from it. pf can turn on Options > Advanced > Always announce to all trackers in a tier /\n"
-                "    to all tiers. This applies to every torrent in qBittorrent."
-            )
-            if not user.YES and user.ask("    Type yes to change it: ") != "yes":
-                raise user.SeedError("qBittorrent settings left unchanged")
-            self.call(
-                "app/setPreferences",
-                {"json": json.dumps({"announce_to_all_trackers": True, "announce_to_all_tiers": True})},
-            )
-            return True
-        return False
+        prefs = self.read("app/preferences")
+        if all(prefs.get(key) for key in settings):
+            return False
+        names = " /\n    ".join(ANNOUNCE_ALL[key] for key in settings)
+        print(
+            "    qBittorrent announces to the first tracker that answers, so your seeding tracker would not\n"
+            f"    hear from it. pf can turn on Options > Advanced > Always announce {names}. "
+            "This applies to every torrent in qBittorrent."
+        )
+        if not user.YES and user.ask("    Type yes to change it: ") != "yes":
+            raise user.SeedError("qBittorrent settings left unchanged")
+        self.call("app/setPreferences", {"json": json.dumps(dict.fromkeys(settings, True))})
+        return True
 
     def update_trackers(self, mine):
         extra = (

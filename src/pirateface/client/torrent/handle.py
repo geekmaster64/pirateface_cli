@@ -12,7 +12,7 @@ from pirateface.client import alerts, api, freshness, rescue
 from pirateface.client.files import Unavailable, Unsafe, _relative, real_files
 from pirateface.client.torrent.helpers import _wait_until
 from pirateface.client.torrent.meta import _cache_file_list, _check_listing, _torrent_params
-from pirateface.client.torrent.session import _forget, _get_session
+from pirateface.client.torrent.session import _forget, _get_session, apply_torrent_flags
 from pirateface.client.torrent.state import RepoState, _active, _handles, _idle_cv, _lock, _remember
 from pirateface.client.torrent.stats import _show_status
 
@@ -76,7 +76,7 @@ def _handle(repo_id, resume=None, magnet=None, where=None, accept_terms=None):
         if magnet is None:
             raise Unavailable()
     atp, saved = _torrent_params(repo_id, magnet, resume, cache_list=not from_index, accept_terms=accept_terms)
-    h = _get_session().add_torrent(atp)
+    h = _get_session().add_torrent(apply_torrent_flags(atp))
     _wait_for_metadata(repo_id, h)
     _check_listing(repo_id, h, saved)
     _cache_file_list(saved, h)

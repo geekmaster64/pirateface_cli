@@ -3,6 +3,8 @@ import sys
 
 import pirateface._internal.boot  # noqa: F401  # uv tools skip .pth files
 
+_VC_REDIST_URL = "https://aka.ms/vs/17/release/vc_redist.x64.exe"
+
 
 def main():
     if hasattr(sys.stdout, "reconfigure"):
@@ -12,6 +14,21 @@ def main():
     except KeyboardInterrupt:
         print("\nStopped.", file=sys.stderr)
         sys.exit(130)  # Ctrl-C is how pf work is meant to stop: a message, not a traceback
+    except ImportError as error:
+        if not _is_windows_libtorrent_import_error(error):
+            raise
+        print(
+            "error: libtorrent failed to load on Windows. Install the Microsoft Visual C++ "
+            f"Redistributable (x64), then run pf again: {_VC_REDIST_URL}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+
+def _is_windows_libtorrent_import_error(error):
+    if sys.platform != "win32":
+        return False
+    return error.name == "libtorrent" or ("libtorrent" in str(error) and "DLL load failed" in str(error))
 
 
 def _main():
@@ -28,6 +45,7 @@ def _main():
             "  pf seed --dual-seed          1.1 twin alongside 1.0, same bytes (qBittorrent/spill)\n"
             "  pf work --once               one queued model, from Hugging Face\n"
             "  pf seed --budget SIZE          pledge disk space; auto-rotate the most-needed model files (pf smart-seed)\n"
+            "  pf seed --build                only build queued models and submit them; keeps nothing on disk\n"
             "  pf restore PATH              put a .torrent back on a listing\n"
             "  pf index [--sync|--add]      show the cached index, mirror it, or add it to qBittorrent\n"
             "  pf keep publish|resolve      a magnet pointer on the DHT, found by repo id\n"

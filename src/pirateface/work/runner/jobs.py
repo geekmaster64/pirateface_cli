@@ -1,19 +1,26 @@
 """Per-job execution for the work runner: build, submit and report one queued job."""
 
 import contextlib
+import re
 import sys
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from pirateface import ui
-from pirateface._internal.skip import kept_files
+from pirateface._internal.skip import SKIP, is_skipped_path, kept_files
 from pirateface.client import api
 from pirateface.config import API, TORRENT_OVERSIZE_MESSAGE, flag
 from pirateface.seed import hybrid, proofs, user
-from pirateface.work import build, checkpoint, control, site, source, state
+from pirateface.seed.plan import plan
+from pirateface.work import build, checkpoint, control, hf_file, site, source, state
 from pirateface.work.errors import LeaseHeld, LeaseLost, Oversize, WorkError, WorkUnreachable
 from pirateface.work.renewal import Lease
 from pirateface.work.runner.helpers import _job_size, _said
+
+# What pf 0.3.6 to 0.3.17 left out besides the v1.1 rule. Only read to recognise a job those versions saved.
+_WIDER_RULE = re.compile(
+    r"(^|/)(__pycache__/|id_(rsa|dsa|ecdsa|ed25519))|\.(pem|key|ppk|p12|pfx|kdbx|incomplete|lock|part)$", re.IGNORECASE
+)
 
 
 @dataclass(frozen=True)
@@ -77,7 +84,10 @@ def _reconcile(job, name, infohash, keep=None):
 
 def _prepare_job(run, job, max_bytes):
     run.lane.publish("verifying", job["repoId"])
-    files = kept_files(job["files"])
+    try:
+        _, files = plan(job["repoId"], job["revision"], job["files"])
+    except user.SeedError as e:
+        raise WorkError(str(e)) from e  # this job only: the worker goes on with the next one
     skipped = len(job["files"]) - len(files)
     job = {**job, "files": files}
     total = _job_size(job, max_bytes)
@@ -92,9 +102,15 @@ def _prepare_job(run, job, max_bytes):
     return job, total
 
 
+def _dropped_by_wider_rule(job, names):
+    """The repo's files that pf 0.3.6 to 0.3.17 left out of the saved job and the v1.1 rule packs."""
+    listed = {f["path"] for f in job["files"]}
+    return [n for n in names if _WIDER_RULE.search(n) and not is_skipped_path(n) and n not in listed]
+
+
 def _ensure_public_repo(run, job):
     try:
-        source.ensure_public_repo(job["repoId"], job["revision"])
+        return hf_file.ensure_public_repo(job["repoId"], job["revision"])
     except WorkUnreachable as e:
         if _release(run.key, job, post=run.post):
             state.clear(run.name, files=False)
@@ -208,20 +224,26 @@ def _process_job(
     post=None,
     submission=None,
     keep=None,
+    same_rule=True,
 ):
     run = _JobRun(key, trackers, name, max_download_rate, connections, threads, post, keep, control.current.get())
-    job, total = _prepare_job(run, job, max_bytes)
     try:
-        if not job["files"]:
-            raise WorkError(f"{job['repoId']}: every leased file is excluded from the torrent; nothing to build")
+        job, total = _prepare_job(run, job, max_bytes)
         if fresh:
             state.save(job, run.name)
-        _ensure_public_repo(run, job)
+        names = _ensure_public_repo(run, job)
+        if not same_rule and (dropped := _dropped_by_wider_rule(job, names)):
+            print(
+                f"    The saved job leaves out files that belong in the torrent ({', '.join(dropped[:3])}); starting over."
+            )
+            state.clear(run.name, files=True)
+            _release(run.key, job, post=run.post)
+            return None
         plen = hybrid.piece_length(total)
         run.lane.publish("hashing", job["repoId"])
         saved = checkpoint.load_progress(job, plen, not flag("PF_NO_BLOCK_PROOFS"), run.name)
         infohash, status, answer = _build_and_submit(run, job, total, saved)
-    except WorkUnreachable:
+    except (WorkUnreachable, Oversize):
         raise
     except (WorkError, user.SeedError) as e:
         if isinstance(e, LeaseLost) and submission:
@@ -254,7 +276,7 @@ def _work_once(
     """Take one new job. Returns its result, or None if no job was queued."""
     options = {"threads": threads, "post": post, "keep": keep}
     control.current.get().publish("polling")
-    status, job = site.lease(key, name, max_bytes, post=post)
+    status, job = site.lease(key, name, max_bytes, node_id=keep.node_id if keep is not None else None, post=post)
     if status == 204:
         return None
     if status == 409:
@@ -297,7 +319,8 @@ def _resume_once(
     post=None,
     keep=None,
 ):
-    """Renew and process the saved job. Returns None if the saved lease expired."""
+    """Renew and process the saved job. Returns None if the saved lease expired, or was
+    given back because an older pf filtered its files with another rule."""
     control.current.get().publish("resuming", saved["job"]["repoId"])
     saved = {**saved, "job": {**saved["job"], "files": kept_files(saved["job"]["files"])}}
     try:
@@ -319,4 +342,5 @@ def _resume_once(
         raise user.SeedError(f"could not resume lease ({status}): {_said(answer, 'request failed')}")
     print(f"Resuming {saved['job'].get('repoId', 'saved job')}.")
     options = {"threads": threads, "post": post, "submission": saved.get("submission"), "keep": keep}
+    options["same_rule"] = saved.get("rule") == SKIP.pattern
     return _process_job(saved["job"], key, trackers, name, max_bytes, max_download_rate, connections, **options)

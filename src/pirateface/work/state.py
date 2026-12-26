@@ -7,6 +7,7 @@ import json
 import os
 import re
 
+from pirateface._internal.skip import SKIP
 from pirateface.work.checkpoint import _path, _write, clear_files
 
 __all__ = [
@@ -106,7 +107,10 @@ def lock_file(path):
             import msvcrt
 
             if os.fstat(fd).st_size == 0:
-                os.write(fd, b"\0")
+                try:
+                    os.write(fd, b"\0")
+                except PermissionError as error:  # another process made the file just now, and locked this byte first
+                    raise CheckpointLocked(f"could not acquire checkpoint lock at {path}") from error
             os.lseek(fd, 0, os.SEEK_SET)
             try:
                 msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
@@ -137,7 +141,7 @@ def lock_file(path):
 
 
 def save(job, name=None, *, submission=None):
-    saved = {"leaseId": job["leaseId"], "job": job}
+    saved = {"leaseId": job["leaseId"], "job": job, "rule": SKIP.pattern}  # the rule that filtered job["files"]
     if submission is not None:
         saved["submission"] = submission
     _write(_path(name), saved)

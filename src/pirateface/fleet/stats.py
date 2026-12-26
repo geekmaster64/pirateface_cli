@@ -17,6 +17,8 @@ class Stats:
         self.plan = {"phase": "starting", "next_plan_at": None, "budget_skips": 0, "stalls": 0, "failures": 0}
         self.previous = {}
         self.uploaded = self.downloaded = 0
+        self.statuses = {}  # infohash -> what libtorrent said last
+        self.lock = threading.Lock()
 
     def phase(self, name, delay=None):
         self.plan = {**self.plan, "phase": name, "next_plan_at": time.time() + delay if delay is not None else None}
@@ -29,7 +31,15 @@ class Stats:
         self.plan = {**self.plan, "failures": self.plan["failures"] + 1, "stalls": self.plan["stalls"] + int(stalled)}
 
     def snapshot(self):
-        rows = []
+        with self.lock:
+            return self._snapshot()
+
+    def snapshot_with_statuses(self):
+        with self.lock:
+            return self._snapshot(), self.statuses
+
+    def _snapshot(self):
+        rows, statuses = [], {}
         handles = self.handles.copy()
         # Keep only live counters. Retiring a handle must not subtract its traffic from this run.
         previous = self.previous
@@ -43,6 +53,7 @@ class Stats:
             except RuntimeError:  # removed during the snapshot
                 self.previous[infohash] = (handle, up, down)
                 continue
+            statuses[infohash] = status
             sent, received = status.all_time_upload, status.all_time_download
             self.uploaded += max(0, sent - up)
             self.downloaded += max(0, received - down)
@@ -57,6 +68,7 @@ class Stats:
                     "downloaded_bytes": received,
                 }
             )
+        self.statuses = statuses
         return {
             "schema": 1,
             "pid": os.getpid(),
@@ -83,10 +95,10 @@ class Stats:
 
 @contextlib.contextmanager
 def reporting(directory, fleet_dir, handles):
-    if directory is None:
-        yield None
-        return
     stats = Stats(handles)
+    if directory is None:
+        yield stats
+        return
     path = Path(directory) / f"smart-seed-{os.getpid()}.json"
     try:
         if path.parent.resolve().is_relative_to(fleet_dir.resolve()):

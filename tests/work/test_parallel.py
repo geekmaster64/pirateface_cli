@@ -13,7 +13,7 @@ from unittest.mock import Mock, patch
 
 from pirateface import cli, ui
 from pirateface.seed import hybrid, proofs, user
-from pirateface.work import build, checkpoint, runner, site, source
+from pirateface.work import build, checkpoint, hf_file, runner, site, source
 from pirateface.work.errors import WorkError, WorkUnreachable
 from pirateface.work.renewal import Lease
 
@@ -37,15 +37,10 @@ class ParallelWork(unittest.TestCase):
         self.total = sum(map(len, self.data.values()))
         self.plen = hybrid.piece_length(self.total)
         self.trackers = ["https://example.invalid/announce"]
-        self.open = self.enterContext(patch.object(source, "_open", side_effect=self.response))
+        self.open = self.enterContext(patch.object(hf_file, "Download", side_effect=self.response))
 
-    def response(self, url, headers, path, start, end, timeout, pause):
-        data = self.data[path]
-        chunk = io.BytesIO(data[start : end + 1])
-        chunk.status = 206
-        chunk.headers = {"Content-Range": f"bytes {start}-{min(end, len(data) - 1)}/{len(data)}"}
-        chunk.geturl = lambda: url
-        return chunk, len(data)
+    def response(self, url, headers, path, offset, size, connections):
+        yield self.data[path][offset:]
 
     def build(self, lane, threads, max_download_rate=None):
         lease = Lease("key", "job", self.total)
@@ -72,23 +67,12 @@ class ParallelWork(unittest.TestCase):
         expected = self.build("serial", 1)
         second_done = threading.Event()
 
-        class SecondFile(io.BytesIO):
-            def close(self):
-                super().close()
-                second_done.set()
-
-        def concurrent(url, headers, path, start, end, timeout, pause):
+        def concurrent(url, headers, path, offset, size, connections):
             if path == "a":
                 self.assertTrue(second_done.wait(5), "the second file must run concurrently")
+            yield self.data[path][offset:]
             if path == "b":
-                chunk = SecondFile(self.data[path][start : end + 1])
-                chunk.status = 206
-                chunk.headers = {
-                    "Content-Range": f"bytes {start}-{min(end, len(self.data[path]) - 1)}/{len(self.data[path])}"
-                }
-                chunk.geturl = lambda: url
-                return chunk, len(self.data[path])
-            return self.response(url, headers, path, start, end, timeout, pause)
+                second_done.set()
 
         self.open.side_effect = concurrent
         self.assertEqual(self.build("parallel", 2), expected)
@@ -96,10 +80,10 @@ class ParallelWork(unittest.TestCase):
     def test_failed_stream_preserves_completed_prefix_and_resumes(self):
         expected = self.build("serial", 1)
 
-        def fail_second(url, headers, path, start, end, timeout, pause):
+        def fail_second(url, headers, path, offset, size, connections):
             if path == "b":
                 raise WorkUnreachable("offline")
-            return self.response(url, headers, path, start, end, timeout, pause)
+            return self.response(url, headers, path, offset, size, connections)
 
         self.open.side_effect = fail_second
         with self.assertRaisesRegex(WorkUnreachable, "offline"):
@@ -146,26 +130,15 @@ class ParallelWork(unittest.TestCase):
 
     def test_each_stream_uses_the_configured_hub_token(self):
         self.build("auth", 3)
-        # Each file issues a range-discovery request plus a fetch request.
-        self.assertEqual(self.open.call_count, 2 * len(self.data))
+        self.assertEqual(self.open.call_count, len(self.data))
         for call in self.open.call_args_list:
             self.assertEqual(call.args[1].get("Authorization"), "Bearer test-token")
 
-    def test_parallel_files_over_ranged_streams_share_one_rate_limiter(self):
-        self.open.stop()
-        ranges = []
+    def test_parallel_files_share_one_rate_limiter(self):
         budget = source.RateLimiter(100_000_000)
         self.enterContext(patch.object(source, "RateLimiter", return_value=budget))
-
-        def open_range(url, timeout, *, headers=None, policy=None):
-            start, end = map(int, headers["Range"].removeprefix("bytes=").split("-"))
-            ranges.append((start, end))
-            return self.response(url, headers, url.rsplit("/", 1)[-1], start, end, timeout, None)[0]
-
-        with patch.object(source, "_http_open_request", side_effect=open_range):
-            self.build("ranged", 2, max_download_rate=100_000_000)
+        self.build("limited", 2, max_download_rate=100_000_000)
         self.assertEqual(budget._bytes_read, self.total)
-        self.assertTrue(all(end - start + 1 <= source.SPAN for start, end in ranges))
 
     def test_cli_uses_one_lease_one_budget_and_one_submission(self):
         argv = ["pf", "work", "--once", "-y", "--hashing-threads", "3", "--max-download-rate", "100"]
@@ -174,7 +147,7 @@ class ParallelWork(unittest.TestCase):
         self.enterContext(patch.object(user, "load_key", return_value="key"))
         self.enterContext(patch.object(runner.api, "trackers", return_value=self.trackers))
         self.enterContext(patch.object(proofs, "answer", return_value={}))
-        self.enterContext(patch.object(source, "ensure_public_repo"))
+        self.enterContext(patch.object(hf_file, "ensure_public_repo"))
         lease = self.enterContext(patch.object(site, "lease", return_value=(200, self.job)))
         self.enterContext(patch.object(site, "renew", return_value=(200, {})))
         self.enterContext(patch.object(site, "release", side_effect=AssertionError("unexpected release")))

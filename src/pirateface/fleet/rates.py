@@ -8,15 +8,17 @@ import libtorrent as lt
 from pirateface.client.files import _file_index
 
 
-def _plan_index(current_plan):
-    """Index the current plan's files by infohash, and the paths it names for each infohash."""
+def _plan_index(current_plan, queued):
+    """Index the files this cycle still has to download by infohash, and the paths the plan names for each infohash.
+    The plan's other files may never fit the budget, so they are not downloads."""
     plan_by_hash = {}
     plan_paths = {}
     if current_plan is not None:
         for model in current_plan.models:
             for plan_file in model.files:
-                plan_by_hash.setdefault(model.infohash, []).append(plan_file)
                 plan_paths.setdefault(model.infohash, set()).add(plan_file.path)
+    for job in queued:
+        plan_by_hash.setdefault(job.model.infohash, []).extend(job.files)
     return plan_by_hash, plan_paths
 
 
@@ -105,15 +107,16 @@ class RateSnapshot:
     """Live per-file transfer rates and download progress for the heartbeat: reads h.status() for each open
     handle and maps (infohash, path) to (upload_bps, download_bps) plus a per-file progress in [0.0, 1.0],
     plus the aggregate download rate. A handle that is gone, mid-removal, or unreadable is just absent from
-    the snapshot. Held files and the selected-but-still-downloading files the current plan names are listed;
+    the snapshot. Held files and the plan's files that this cycle still has to download (held.queued) are listed;
     held files win the dedup over plan files. Upload is split equally across the listed files, download
     equally across the still-incomplete ones (0 when all are complete); the remainder lands on the first
     files, so the per-file sums match the handle totals. The current plan lives in plan_box (a dict with a
     "plan" key), updated by the loop on every rotation."""
 
-    def __init__(self, handles, plan_box=None):
+    def __init__(self, handles, plan_box=None, held=None):
         self._handles = handles
         self._plan_box = plan_box if plan_box is not None else {}
+        self._held = held
         self._lock = threading.Lock()
 
     def __call__(self, entries):
@@ -123,7 +126,7 @@ class RateSnapshot:
         held_by_hash = {}
         for entry in entries:
             held_by_hash.setdefault(entry.infohash, []).append(entry)
-        plan_by_hash, plan_paths = _plan_index(current_plan)
+        plan_by_hash, plan_paths = _plan_index(current_plan, list(self._held.queued) if self._held else ())
         rates, live_progress, pending, total_download = {}, {}, [], 0
         for infohash, handle in handles.items():
             snapshot = _read_handle(infohash, handle, held_by_hash, plan_by_hash, plan_paths)

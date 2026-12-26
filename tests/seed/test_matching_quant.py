@@ -28,7 +28,8 @@ PLEN = 1 << 15
 
 def build_torrent(folder):
     """A real hybrid torrent of the folder, exactly as the site serves a completed upload."""
-    data, _v1, _v2 = hybrid.build(folder, TRACKERS, plen=PLEN)
+    paths = [p.relative_to(folder).as_posix() for p in pathlib.Path(folder).rglob("*") if p.is_file()]
+    data, _v1, _v2 = hybrid.build(folder, TRACKERS, paths, plen=PLEN)
     return data
 
 

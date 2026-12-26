@@ -1,0 +1,28 @@
+# Pirate Face Smart Seeding: download and seed the most-needed model files.
+#
+# User unit, no root needed. Install:
+#   cp systemd/pirateface-smart-seed.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now pirateface-smart-seed
+#   loginctl enable-linger "$USER"   # survive logout and reboot
+#
+# Change the budget or any flag without editing this file:
+#   systemctl --user edit pirateface-smart-seed
+# Logs: journalctl --user -u pirateface-smart-seed -f
+# See docs/systemd.md.
+
+[Unit]
+Description=Pirate Face Smart Seeding
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/pf smart-seed --budget 200G
+Restart=on-failure
+RestartSec=30
+TimeoutStopSec=120
+EnvironmentFile=-%h/.config/pirateface/pf.env
+
+[Install]
+WantedBy=default.target

@@ -116,20 +116,21 @@ def run(args, *, post=None, sleep=None, trackers_of=None, events=None):
         _consent(getattr(args, "seed", False))
     except user.SeedError as e:
         sys.exit(f"error: {e}")
-    if args.clear_progress:
-        try:
-            checkpoint.clear_files(args.name)
-        except OSError as e:
-            sys.exit(f"error: could not remove progress checkpoint: {e}")
-        print("Discarded saved progress hashes for this worker; the saved lease was not changed.")
     trackers = trackers_of(key)
     max_bytes = None if args.max_size is None else args.max_size * 1024**3
     max_download_rate = None if args.max_download_rate is None else args.max_download_rate * 1_000_000
     try:
-        with state.lock(args.name), control.running(args.name, events), _keeper(args) as keep:
-            return _run_locked(
-                args, key, trackers, max_bytes, max_download_rate, post=post, sleep=sleep, clock=clock, keep=keep
-            )
+        with state.lock(args.name):
+            if args.clear_progress:
+                try:
+                    checkpoint.clear_files(args.name)
+                except OSError as e:
+                    sys.exit(f"error: could not remove progress checkpoint: {e}")
+                print("Discarded saved progress hashes for this worker; the saved lease was not changed.")
+            with control.running(args.name, events), _keeper(args) as keep:
+                return _run_locked(
+                    args, key, trackers, max_bytes, max_download_rate, post=post, sleep=sleep, clock=clock, keep=keep
+                )
     except WorkError as e:
         sys.exit(f"error: {e}")
     except state.CheckpointLocked:

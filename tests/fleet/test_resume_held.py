@@ -4,6 +4,7 @@ A clean stop's resume data skips that check when the files still match. A same-l
 """
 
 import contextlib
+import io
 import os
 import shutil
 import signal
@@ -19,11 +20,11 @@ import libtorrent as lt
 
 from pirateface.client import alerts
 from pirateface.client.files import _file_index
-from pirateface.fleet import download as fleet_download
-from pirateface.fleet import plan, resume, runner
+from pirateface.fleet import account, download, hash_trees, plan, resume, runner
 from pirateface.fleet.plan import PlanFile, PlanModel
 from pirateface.fleet.resume import prune_resume, save_resume
 from pirateface.fleet.store import RESUME_DIR, HeldFile, Store, unrecorded
+from tests.fleet.local_site import listening_session
 
 PIECE = 256 * 1024
 
@@ -48,8 +49,12 @@ def _make_torrent(root, payload):
     return data, str(lt.torrent_info(data).info_hashes().v1)
 
 
-class ResumeHeldTests(unittest.TestCase):
-    """#405: after a restart, held files are back in the session and checked; a failed check demotes the file."""
+class _Stop(Exception):
+    """Raised by the stubbed plan fetch to end the loop under test."""
+
+
+class _HeldTorrent(unittest.TestCase):
+    """A fleet folder holding x.bin of a real torrent, and a local session to add it to."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
@@ -71,12 +76,12 @@ class ResumeHeldTests(unittest.TestCase):
         if self.pump:
             alerts.stop_pump()
         for h in self.handles.values():
-            self.session.remove_torrent(h)
+            self.session.remove_torrent(h.raw)
         del self.session
         self.tmp.cleanup()
 
     def _session(self):
-        return lt.session(
+        return listening_session(
             {
                 "listen_interfaces": "127.0.0.1:0",
                 "enable_dht": False,
@@ -89,22 +94,30 @@ class ResumeHeldTests(unittest.TestCase):
             }
         )
 
-    def resume(self, data):
-        with self.site(data):
+    def resume(self, data, **torrent_file):
+        with self.site(data, **torrent_file):
             t0 = time.monotonic()
             runner._resume_held(self.fleet, self.held, self.handles)
             return time.monotonic() - t0
 
     @contextlib.contextmanager
-    def site(self, data):
+    def site(self, data, **torrent_file):
         with (
-            mock.patch.object(runner, "_get_session", side_effect=lambda: self.session),
-            mock.patch("pirateface.fleet.download._get_session", side_effect=lambda: self.session),
+            mock.patch.object(hash_trees, "_get_session", side_effect=lambda: self.session),
             mock.patch("pirateface.fleet.download.api.TRACKERS", ()),
             mock.patch("pirateface.fleet.download.api.download", return_value=None),
-            mock.patch("pirateface.fleet.download.api.torrent_file", return_value=data),
+            mock.patch("pirateface.fleet.download.api.torrent_file", **(torrent_file or {"return_value": data})),
         ):
             yield
+
+    def _new_session(self):
+        if self.pump:
+            alerts.stop_pump()
+            self.pump = False
+        for h in self.handles.values():
+            self.session.remove_torrent(h.raw)
+        self.handles.clear()
+        self.session = self._session()
 
     def checked(self):
         h = self.handles[self.ih]
@@ -115,6 +128,10 @@ class ResumeHeldTests(unittest.TestCase):
                 return h
             time.sleep(0.1)
         self.fail(f"check did not finish: {h.status().state}")
+
+
+class ResumeHeldTests(_HeldTorrent):
+    """#405: after a restart, held files are back in the session and checked; a failed check demotes the file."""
 
     def test_restart_seeds_held_files(self):
         self.resume(self.data)
@@ -190,7 +207,7 @@ class ResumeHeldTests(unittest.TestCase):
         self.assertEqual(ended, [True])  # the signal is passed on, once the data is saved
 
     def test_a_failed_first_plan_still_saves(self):
-        self.assertIn("down", self._run(first_plan=plan.Unavailable("down")).code)
+        self._run(first_plan=plan.Unavailable("down"))
         self.assertTrue(self.saved.is_file())
 
     def test_a_change_during_the_save_is_not_trusted(self):
@@ -232,7 +249,8 @@ class ResumeHeldTests(unittest.TestCase):
             return atp
 
         resume.expect(self.fleet, self.ih, lt.torrent_info(data))
-        self.handles[self.ih] = self.session.add_torrent(params(self.fleet / self.ih))
+        with self.site(data):
+            self.handles[self.ih] = hash_trees.add(params(self.fleet / self.ih))
         self._wait_for(lambda: self.handles[self.ih].status().is_seeding)
         alerts.start_pump(self.session, False)
         self.pump = True
@@ -242,14 +260,15 @@ class ResumeHeldTests(unittest.TestCase):
         os.utime(self.target, ns=(before.st_atime_ns, before.st_mtime_ns))  # so the resume data is still used
         self._new_session()
         resumed = resume.attach_resume(params(self.fleet / self.ih), self.fleet, self.ih)
-        self.handles[self.ih] = self.session.add_torrent(resumed)
+        with self.site(data):
+            self.handles[self.ih] = hash_trees.add(resumed)
         self._wait_for(lambda: self.handles[self.ih].status().is_seeding)
 
         peer, failed = self._session(), []
-        download = peer.add_torrent(params(Path(self.tmp.name) / "peer"))
+        fetching = peer.add_torrent(params(Path(self.tmp.name) / "peer"))
 
         def rejected():
-            download.connect_peer(("127.0.0.1", self.session.listen_port()))
+            fetching.connect_peer(("127.0.0.1", self.session.listen_port()))
             peer.wait_for_alert(200)
             new = [int(a.piece_index) for a in peer.pop_alerts() if isinstance(a, lt.hash_failed_alert)]
             failed.extend(new)
@@ -268,6 +287,16 @@ class ResumeHeldTests(unittest.TestCase):
         self.target.unlink()
         self._fetch({"x.bin": len(self.payload)}, seed)
         self.assertEqual(save_resume(self.fleet, Store(self.fleet, self.held.entries), self.handles), 0)
+
+    def test_output_that_blocks_does_not_hold_up_the_save(self):
+        self._check()
+        blocked = threading.Event()
+        self.addCleanup(blocked.set)
+        with mock.patch.object(resume, "print", lambda *_args, **_kwargs: blocked.wait(), create=True):
+            started = time.monotonic()
+            self.assertEqual(save_resume(self.fleet, self.held, self.handles), 1)
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertTrue(self.saved.is_file())
 
     def test_damaged_resume_data_is_checked(self):
         self._save()
@@ -324,12 +353,7 @@ class ResumeHeldTests(unittest.TestCase):
         self._fail_change_and_fetch_again(mock.patch.object(alerts, "flush_to_disk", side_effect=TimeoutError))
 
     def test_a_file_changed_after_a_stalled_fetch_is_not_trusted(self):
-        def stall(*args, **kwargs):
-            download(*args, **kwargs)
-            raise TimeoutError("stalled")
-
-        download = fleet_download._wait_download
-        self._fail_change_and_fetch_again(mock.patch.object(fleet_download, "_wait_download", stall))
+        self._fail_change_and_fetch_again(self._stall())
 
     def test_restored_params_keep_the_new_trackers_and_refuse_another_torrent(self):
         self._save()
@@ -341,6 +365,17 @@ class ResumeHeldTests(unittest.TestCase):
         files = self.saved.read_bytes().partition(b"\n")[0]
         self.saved.write_bytes(files + b"\n" + lt.bencode(lt.write_resume_data(other)))
         self.assertIsNone(resume.attach_resume(atp, self.fleet, self.ih))
+
+    def _stall(self, before=lambda: None):
+        """A fetch whose bytes all arrive, and which then stalls; before() runs in between."""
+
+        def stall(*args, **kwargs):
+            yield from watch(*args, **kwargs)
+            before()
+            raise TimeoutError("stalled")
+
+        watch = download.watch_download
+        return mock.patch.object(download, "watch_download", stall)
 
     def _fail_change_and_fetch_again(self, failure):
         """The first fetch fails after its bytes arrive, and the file changes before the next one."""
@@ -376,15 +411,6 @@ class ResumeHeldTests(unittest.TestCase):
         self._check()
         self.assertEqual(save_resume(self.fleet, self.held, self.handles), 1)
 
-    def _new_session(self):
-        if self.pump:
-            alerts.stop_pump()
-            self.pump = False
-        for h in self.handles.values():
-            self.session.remove_torrent(h)
-        self.handles.clear()
-        self.session = self._session()
-
     def _restart(self):
         """The states the held torrent goes through in a new session, up to the end of its check."""
         self._new_session()
@@ -417,9 +443,8 @@ class ResumeHeldTests(unittest.TestCase):
 
         def fetch(*_args):
             if first_plan:
-                finish_check()
                 raise first_plan
-            return SimpleNamespace(models=(), allocated_bytes=0, evict=())
+            return plan.Plan(1 << 30, 0, (), ())
 
         self.held.save()
         args = SimpleNamespace(budget=1 << 30, stats_dir=None, unrecorded="keep", build=False)
@@ -428,12 +453,14 @@ class ResumeHeldTests(unittest.TestCase):
             mock.patch.object(runner.heartbeat, "send"),
             mock.patch.object(runner.heartbeat, "start"),
             mock.patch.object(runner.plan, "fetch", fetch),
-            mock.patch.object(runner, "time", SimpleNamespace(sleep=wait)),
+            mock.patch.object(runner, "time", SimpleNamespace(sleep=wait, time=time.time)),
+            mock.patch.object(runner, "_say_seeding"),  # it sleeps in a thread of its own
+            mock.patch.object(account, "start"),
+            mock.patch.object(hash_trees, "watch"),
             mock.patch.object(runner, "_builder", self._keep_handles),
-            self.assertRaises((SystemExit, KeyboardInterrupt)) as caught,
+            self.assertRaises(KeyboardInterrupt),
         ):
             runner._run_locked(args, self.fleet)
-        return caught.exception
 
     def _keep_handles(self, _args, _fleet_dir, _held, handles):
         self.handles = handles
@@ -446,7 +473,8 @@ class ResumeHeldTests(unittest.TestCase):
         seed.add_torrent(atp)
         return seed
 
-    def _fetch(self, sizes, seed):
+    def _fetch(self, sizes, seed, until=None):
+        """Run one fetch to its end, or close it once it yields until."""
         files = tuple(PlanFile(path, "", size, 1, 0) for path, size in sizes.items())
         job = SimpleNamespace(model=PlanModel("org/Name", self.ih, "test", files), files=files)
         done = threading.Event()
@@ -460,7 +488,143 @@ class ResumeHeldTests(unittest.TestCase):
         thread.start()
         try:
             with self.site(self.data):
-                runner._fetch(job, self.fleet, self.held, self.handles)
+                client = runner.Session(self.fleet)
+                client.handles = self.handles
+                fetch = runner._fetch(job, self.held, client, lambda: 1)
+                for state in fetch:
+                    if until is not None and state is until:
+                        fetch.close()
+                    time.sleep(0.02)
         finally:
             done.set()
             thread.join()
+
+
+class TorrentAfterOutageTests(_HeldTorrent):
+    """A start while the site cannot be reached adds held torrents from their magnet. Before each plan, such a torrent
+    is asked for again, so its files are checked and seed once the site answers."""
+
+    def start_offline(self):
+        self.resume(None, side_effect=download.api.Unreachable("down"))
+        self.assertFalse(self.handles[self.ih].status().has_metadata)
+
+    def before_plan(self, **torrent_file):
+        with (
+            mock.patch.object(hash_trees, "_get_session", return_value=self.session),
+            mock.patch("pirateface.fleet.download.api.TRACKERS", ()),
+            mock.patch("pirateface.fleet.download.api.download", return_value=None),
+            mock.patch("pirateface.fleet.download.api.torrent_file", **torrent_file) as asked,
+        ):
+            runner._add_missing_torrents(self.fleet, self.held, self.handles)
+        return asked
+
+    def test_held_torrent_gets_its_torrent_when_the_site_is_back(self):
+        self.start_offline()
+        handle = self.handles[self.ih]
+        self.before_plan(return_value=self.data)
+        self.assertIs(self.handles[self.ih], handle)  # the same handle: the account tracker and stats keep it
+        h = self.checked()
+        ti = h.torrent_file()
+        progress = h.file_progress(lt.torrent_handle.piece_granularity)
+        self.assertEqual(progress[_file_index(ti, "x.bin")], len(self.payload))
+        self.assertEqual(h.file_priority(_file_index(ti, "config.json")), 0)  # nothing else is downloaded
+        runner._demote_unverified(self.fleet, self.held, self.handles)
+        self.assertFalse(self.held.entries[0].partial)
+
+    def test_the_late_torrent_file_uses_and_renews_saved_resume_data(self):
+        for start in ("checked", "from resume data"):
+            with self.subTest(start):
+                self.start_offline()
+                self.before_plan(return_value=self.data)
+                self.checked()
+                states = {a.state for a in self.session.pop_alerts() if isinstance(a, lt.state_changed_alert)}
+                self.assertEqual(lt.torrent_status.checking_files in states, start == "checked")
+                alerts.start_pump(self.session, False)
+                self.pump = True
+                self.assertEqual(save_resume(self.fleet, self.held, self.handles), 1)
+                self._new_session()
+
+    def test_a_file_list_from_a_peer_leaves_no_record_to_save_by(self):
+        self.start_offline()
+        with mock.patch.object(hash_trees, "add_metadata", return_value=False):
+            self.before_plan(return_value=self.data)
+        self.assertNotIn((self.fleet, self.ih), resume._expected)
+
+    def test_site_still_down_leaves_the_magnet(self):
+        self.start_offline()
+        raw = self.handles[self.ih].raw
+        self.before_plan(side_effect=download.api.Unreachable("down"))
+        self.assertIs(self.handles[self.ih].raw, raw)  # not added again
+        self.assertFalse(self.handles[self.ih].status().has_metadata)
+
+    def test_torrent_with_its_file_list_is_not_asked_for(self):
+        self.resume(self.data)
+        self.checked()
+        raw = self.handles[self.ih].raw
+        self.before_plan(return_value=self.data).assert_not_called()
+        self.assertIs(self.handles[self.ih].raw, raw)
+
+    def test_unheld_torrent_is_left_alone(self):
+        self.start_offline()
+        self.held.entries = []
+        self.before_plan(return_value=self.data).assert_not_called()
+
+    def test_every_plan_asks(self):
+        with mock.patch.object(runner, "_add_missing_torrents") as add:
+            runner.Session(self.fleet).keep_seeding(self.held)
+        add.assert_called_once_with(self.fleet, self.held, {})
+
+    def test_metadata_that_arrived_first_keeps_the_handle(self):
+        self.resume(self.data)
+        self.checked()
+        handle = self.handles[self.ih]
+        raw = handle.raw
+        with (
+            mock.patch("pirateface.fleet.download.api.TRACKERS", ()),
+            mock.patch("pirateface.fleet.download.api.download", return_value=None),
+            mock.patch("pirateface.fleet.download.api.torrent_file", return_value=self.data),
+        ):
+            atp = runner._held_params(self.fleet, self.ih, self.held.entries[0].repo_id)
+        session = mock.Mock()
+        with mock.patch.object(hash_trees, "_get_session", return_value=session):
+            self.assertFalse(hash_trees.add_metadata(handle, atp))
+        session.remove_torrent.assert_not_called()
+        self.assertIs(handle.raw, raw)
+
+    def run_loop(self, answers):
+        fetched = mock.Mock(side_effect=answers)
+        asked = []
+        current = plan.Plan(10**9, 0, (), ())
+        with (
+            mock.patch.object(runner.plan, "fetch", fetched),
+            mock.patch.object(
+                runner, "_add_missing_torrents", side_effect=lambda *args: asked.append(fetched.call_count)
+            ),
+            mock.patch.object(runner.heartbeat, "send"),
+            mock.patch.object(runner.time, "sleep"),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+            self.assertRaises(_Stop),
+        ):
+            runner._loop(
+                SimpleNamespace(budget=10**9),
+                self.fleet,
+                self.held,
+                current,
+                runner.Session(self.fleet),
+                None,
+                {},
+                None,
+                "n" * 32,
+                None,
+                None,
+            )
+        return asked
+
+    def test_a_failed_plan_fetch_does_not_ask_for_torrents_again(self):
+        answers = [plan.Unavailable("down"), _Stop()]
+        self.assertEqual(self.run_loop(answers), [0])  # only before the first fetch, not on the retry
+
+    def test_a_plan_fetch_asks_for_torrents_again(self):
+        answers = [plan.Plan(10**9, 0, (), ()), _Stop()]
+        self.assertEqual(self.run_loop(answers), [0, 1])

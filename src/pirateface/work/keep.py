@@ -17,8 +17,7 @@ from pirateface import ui
 from pirateface._internal.atomic import write_bytes
 from pirateface.client import api
 from pirateface.client.files import files_in
-from pirateface.client.torrent.session import _get_session
-from pirateface.fleet import heartbeat, store
+from pirateface.fleet import account, hash_trees, heartbeat, store
 from pirateface.fleet.node import node_id
 from pirateface.fleet.rates import RateSnapshot
 from pirateface.fleet.runner import (
@@ -80,6 +79,7 @@ class _Writer:
 class Keeper:
     def __init__(self, fleet_dir, held, budget, name):
         self.fleet_dir, self.held, self.budget, self.name = fleet_dir, held, budget, name
+        self.node_id = node_id(fleet_dir)
         self.lane = fleet_dir / STAGE / ("work" if name is None else f"work-{name}")
         self.stage = self.lane / "files"
         self.handles = {}
@@ -89,24 +89,26 @@ class Keeper:
     @property
     def entries(self):
         """What the heartbeat reports: the held files libtorrent has checked."""
-        verified = {infohash: self._verified(infohash) for infohash in {entry.infohash for entry in self.held.entries}}
-        return [entry for entry in self.held.entries if entry.path in verified[entry.infohash]]
+        entries = list(self.held.entries)
+        verified = {infohash: self._verified(infohash) for infohash in {entry.infohash for entry in entries}}
+        return [entry for entry in entries if entry.path in verified[entry.infohash]]
 
     def _verified(self, infohash):
         return {path for path, whole in _checked(self.handles.get(infohash)).items() if whole}
 
     def adopt(self):
         """Move in what was submitted before and drop staged files that nothing can use."""
-        # Opened here so a bad upload setting stops the run now, not after the first build. libtorrent announces only
-        # to the first tier that answers, and the account's own tracker, which counts seeding, is on the last one.
-        _get_session().apply_settings({"announce_to_all_tiers": True, "announce_to_all_trackers": True})
+        # Opened here so a bad upload setting stops the run now, not after the first build.
+        account.announce_everywhere()
         self.finish()
         self.tidy()
 
     def start(self):
         self.adopt()
+        account.start(self.handles)
+        hash_trees.watch(self.handles)
         _resume_held(self.fleet_dir, self.held, self.handles)
-        beat = RateSnapshot(self.handles), node_id(self.fleet_dir), self.name
+        beat = RateSnapshot(self.handles), self.node_id, self.name
         heartbeat.send(self.budget, self.entries, *beat)
         heartbeat.start(self.budget, self, *beat)
 
@@ -223,7 +225,7 @@ class Keeper:
                 f"stop pf work and delete {store.torrent_dir(self.fleet_dir, infohash)}"
             )
 
-    def finish(self):
+    def finish(self, seed=True):
         """Move submitted files in and seed them. Every step can be repeated, so this also completes a move that
         failed or was killed."""
         if not (torrent := self._submitted()):
@@ -235,7 +237,8 @@ class Keeper:
         except Exception as e:  # the job is submitted: nothing here may turn it into a failed one
             print(f"    Could not move in a submitted model: {e}. Trying again later.", file=sys.stderr)
         with contextlib.suppress(Exception):
-            _resume_held(self.fleet_dir, self.held, self.handles)
+            if seed:
+                _resume_held(self.fleet_dir, self.held, self.handles)
 
     def _move_in(self, torrent, infohash):
         """Move the staged files into the torrent's folder one by one and record them. What else is there stays."""
@@ -250,7 +253,7 @@ class Keeper:
         verified = self._verified(infohash)
         if not all(path in verified and (root / path).is_file() for path, _, _ in files):
             if handle := self.handles.pop(infohash, None):
-                _get_session().remove_torrent(handle)
+                hash_trees.remove(handle)
             for path, size, _ in files:
                 (root / path).parent.mkdir(parents=True, exist_ok=True)
                 if not size:  # an empty file has no bytes to stream
@@ -274,6 +277,20 @@ class Keeper:
         ]
         self.held.save()
         ui.aligned([("kept", f"{repo_id} in {folder}")])
+
+
+def finish_listed(fleet_dir):
+    """For a start without --build: move in the submitted models that the site lists. It then seeds them like any held
+    file. Alone in the directory only: another process may be building there, or have the manifest in memory."""
+    for torrent in sorted(fleet_dir.glob(f"{STAGE}/*/files/*.torrent")):
+        record = api.torrent_status(torrent.stem) or {}
+        if record.get("infohash") != torrent.stem or record.get("status") != "approved":
+            continue
+        with contextlib.suppress(OSError, store.DirectoryBusy, store.StoreError), store.lock(fleet_dir, exclusive=True):
+            held = store.Store(fleet_dir)
+            held.load()
+            name = torrent.parts[-3].removeprefix("work").removeprefix("-") or None
+            Keeper(fleet_dir, held, 0, name).finish(seed=False)
 
 
 @contextlib.contextmanager

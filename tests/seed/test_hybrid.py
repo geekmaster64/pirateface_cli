@@ -2,7 +2,7 @@
 
     uv run --frozen python -m unittest discover -s tests -t . -p "*.py" -v
 
-Every case goes through a public entrypoint (`build`, `build_from`, `piece_length`, `files_under`, `bencode`) and
+Every case goes through a public entrypoint (`build`, `build_from`, `piece_length`, `bencode`) and
 then hands the result to libtorrent, which is what every peer will use. Nothing here patches an internal name, so
 the tests survive the module being rearranged underneath them.
 
@@ -51,11 +51,29 @@ class Folder(unittest.TestCase):
         path.write_bytes(byte * size)
         return path
 
+    def listed(self):
+        """The files a build of this folder packs, as path/size mappings."""
+        return [
+            {"path": path.relative_to(self.root).as_posix(), "size": path.stat().st_size}
+            for path in self.root.rglob("*")
+            if path.is_file() and path.relative_to(self.root).parts[0] != ".pad"
+        ]
+
+    def build(self):
+        return hybrid.build(self.root, TRACKERS, [item["path"] for item in self.listed()])
+
+    def listed_with_sha256(self):
+        """The listed files with their real SHA-256, as a lease from the site carries them."""
+        return [
+            {**item, "sha256": hashlib.sha256((self.root / item["path"]).read_bytes()).hexdigest()}
+            for item in self.listed()
+        ]
+
     def test_libtorrent_loads_what_a_folder_builds(self):
         """The only opinion that matters: a peer's client must accept the torrent and see the same files."""
         self.write("UD-Q8_K_XL/part-00001.gguf", 5000)
         self.write("README.md", 120)
-        data, v1, v2 = hybrid.build(self.root, TRACKERS)
+        data, v1, v2 = self.build()
         ti = lt.torrent_info(data)
         self.assertEqual(ti.name(), "acme-model")
         self.assertEqual(str(ti.info_hashes().v1), v1)
@@ -69,16 +87,86 @@ class Folder(unittest.TestCase):
         """The site keys listings by infohash, so two builds of one folder must not differ in a single byte."""
         self.write("UD-Q8_K_XL/part-00001.gguf", 5000)
         self.write("README.md", 120)
-        first = hybrid.build(self.root, TRACKERS)
-        second = hybrid.build(self.root, TRACKERS)
+        first = self.build()
+        second = self.build()
         self.assertEqual(first[0], second[0])
         self.assertEqual(first[1:], second[1:])
+
+    def test_encoded_size_is_the_built_torrent_for_several_shapes(self):
+        """The length is known before hashing. It has to equal the torrent, or a job that fits is refused."""
+        self.write("UD-Q8_K_XL/part-00001.gguf", 5000)
+        self.write("README.md", 120)
+        self.write("empty", 0)
+        self.write("wide.gguf", (1 << 18) + 50)
+        data, _v1, _v2 = self.build()
+        self.assertEqual(hybrid.encoded_size(self.root.name, self.listed(), TRACKERS), len(data))
+
+    def test_encoded_size_of_one_file_is_the_built_torrent(self):
+        """A single file has no pad files, so its piece count is the other shape the length has to get right."""
+        self.write("model.gguf", (1 << 18) * 2)
+        data, _v1, _v2 = self.build()
+        self.assertEqual(hybrid.encoded_size(self.root.name, self.listed(), TRACKERS), len(data))
+
+    def test_encoded_size_of_two_identical_files_matches_the_torrent(self):
+        """Identical files larger than one piece share one piece layer, so the bound counts it once."""
+        size = (1 << 18) + 1000
+        self.write("a.gguf", size)
+        self.write("b.gguf", size)
+        data, _v1, _v2 = self.build()
+        self.assertGreater(size, hybrid.piece_length(size * 2))
+        self.assertEqual(hybrid.encoded_size(self.root.name, self.listed(), TRACKERS), len(data))
+
+    def test_encoded_size_of_same_sized_different_files_is_short(self):
+        """Without SHA-256s, different bytes of one size share one placeholder piece layer."""
+        size = (1 << 18) + 1000
+        self.write("a.gguf", size, byte=b"A")
+        self.write("b.gguf", size, byte=b"B")
+        data, _v1, _v2 = self.build()
+        self.assertLess(hybrid.encoded_size(self.root.name, self.listed(), TRACKERS), len(data))
+
+    def test_encoded_size_counts_same_size_different_files_with_sha256(self):
+        """Different SHA-256s of one size get separate piece layers, so the estimate equals the build."""
+        size = (1 << 18) + 1000
+        self.write("a.gguf", size, byte=b"A")
+        self.write("b.gguf", size, byte=b"B")
+        data, _v1, _v2 = self.build()
+        listed = self.listed_with_sha256()
+        self.assertNotEqual(listed[0]["sha256"], listed[1]["sha256"])
+        self.assertGreater(size, hybrid.piece_length(size * 2))
+        self.assertEqual(hybrid.encoded_size(self.root.name, listed, TRACKERS), len(data))
+
+    def test_encoded_size_counts_identical_same_size_files_with_one_sha256(self):
+        """Identical SHA-256s of one size share one piece layer, so the estimate equals the build."""
+        size = (1 << 18) + 1000
+        self.write("a.gguf", size, byte=b"A")
+        self.write("b.gguf", size, byte=b"A")
+        data, _v1, _v2 = self.build()
+        listed = self.listed_with_sha256()
+        self.assertEqual(listed[0]["sha256"], listed[1]["sha256"])
+        self.assertEqual(hybrid.encoded_size(self.root.name, listed, TRACKERS), len(data))
+
+    def test_encoded_size_with_null_sha256_never_exceeds_the_build(self):
+        """Unknown SHA-256s stay a lower bound, alone or beside known ones of the same size."""
+        size = (1 << 18) + 1000
+        self.write("a.gguf", size, byte=b"A")
+        self.write("b.gguf", size, byte=b"B")
+        data, _v1, _v2 = self.build()
+        listed = self.listed_with_sha256()
+        unknown = [{**item, "sha256": None} for item in listed]
+        self.assertLessEqual(hybrid.encoded_size(self.root.name, unknown, TRACKERS), len(data))
+        mixed = [listed[0], {**listed[1], "sha256": None}]
+        identical = [mixed[0], {**mixed[1], "sha256": mixed[0]["sha256"]}]
+        self.assertLessEqual(hybrid.encoded_size(self.root.name, mixed, TRACKERS), len(data))
+        self.assertEqual(
+            hybrid.encoded_size(self.root.name, mixed, TRACKERS),
+            hybrid.encoded_size(self.root.name, identical, TRACKERS),
+        )
 
     def test_a_file_that_does_not_fill_a_piece_gets_zero_padding(self):
         """BEP 47: every file but the last starts on a piece boundary, or its pieces mangle its neighbour's."""
         self.write("a.bin", 5000)
         self.write("b.txt", 700)
-        data, _v1, _v2 = hybrid.build(self.root, TRACKERS)
+        data, _v1, _v2 = self.build()
         files = paths_and_sizes(data)
         pads = [(p, s) for p, s in files if "/.pad/" in p]
         self.assertTrue(pads, f"no padding for unaligned files: {files}")
@@ -87,7 +175,7 @@ class Folder(unittest.TestCase):
 
     def test_a_single_file_needs_no_padding(self):
         self.write("model.gguf", 5000)
-        data, _v1, _v2 = hybrid.build(self.root, TRACKERS)
+        data, _v1, _v2 = self.build()
         self.assertEqual([p for p, _s in paths_and_sizes(data) if "/.pad/" in p], [])
 
     def test_a_staged_list_packs_only_the_files_it_names(self):
@@ -101,7 +189,7 @@ class Folder(unittest.TestCase):
         """A multi-piece file owns a merkle tree per piece; a mistake there shows up as a missing or doubled file."""
         size = (1 << 18) * 2 + 1000
         self.write("big.gguf", size)
-        data, _v1, v2 = hybrid.build(self.root, TRACKERS)
+        data, _v1, v2 = self.build()
         ti = lt.torrent_info(data)
         self.assertEqual(real(paths_and_sizes(data)), [("acme-model/big.gguf", size)])
         self.assertEqual(len(v2), 64)
@@ -109,14 +197,7 @@ class Folder(unittest.TestCase):
 
     def test_an_empty_folder_is_refused(self):
         with self.assertRaises(ValueError):
-            hybrid.build(self.root, TRACKERS)
-
-    def test_files_under_leaves_out_a_top_level_pad_directory(self):
-        """A folder that has already been seeded holds .pad files; listing them changes the infohash."""
-        self.write("model.gguf", 100)
-        (self.root / ".pad").mkdir()
-        (self.root / ".pad" / "0-262144").write_bytes(bytes(262144))
-        self.assertEqual(hybrid.files_under(self.root), [["model.gguf"]])
+            self.build()
 
 
 class Stream(unittest.TestCase):
@@ -131,7 +212,7 @@ class Stream(unittest.TestCase):
             root.mkdir()
             (root / "a.bin").write_bytes(b"A" * 40000)
             (root / "b.bin").write_bytes(b"B" * 5000)
-            from_disk = hybrid.build(root, TRACKERS)
+            from_disk = hybrid.build(root, TRACKERS, ["a.bin", "b.bin"])
             from_stream = hybrid.build_from(
                 "acme",
                 [(["a.bin"], self.opener(b"A" * 40000)), (["b.bin"], self.opener(b"B" * 5000))],

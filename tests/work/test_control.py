@@ -15,7 +15,7 @@ from urllib.request import OpenerDirector
 from pirateface import cli
 from pirateface._internal import key
 from pirateface.seed import user
-from pirateface.work import checkpoint, control
+from pirateface.work import checkpoint, control, hf_file
 
 
 class WorkerStatus(unittest.TestCase):
@@ -109,7 +109,12 @@ class WorkerStatus(unittest.TestCase):
                 self.assertNotEqual(caught.exception.code, 0)
         self.http.assert_not_called()
 
-    def run_job(self, complete, *flags, expected=0, visibility=None):
+    def requests(self, part):
+        return sum(part in call.args[0].full_url for call in self.http.call_args_list)
+
+    def run_job(self, complete, *flags, expected=0, visibility=None, failures=()):
+        """visibility: the error every public check ends in. failures: errors the first public checks end in."""
+        failures = iter(failures)
         job = {
             "leaseId": "private-lease",
             "repoId": "org/model",
@@ -123,7 +128,7 @@ class WorkerStatus(unittest.TestCase):
                 stream = io.BytesIO(b"data")
                 stream.status = 206
                 stream.headers = {"Content-Range": "bytes 0-3/4"}
-                stream.geturl = lambda: url
+                stream.geturl = lambda: "https://cdn.example/model.gguf"
                 return stream
             code = 200
             if url.endswith("/api/work/lease"):
@@ -133,8 +138,8 @@ class WorkerStatus(unittest.TestCase):
             elif "/api/torrents/" in url:
                 answer = {}  # no public listing to confirm an expired submission
             elif "/api/models/" in url or url.endswith("/api/trackers"):
-                if visibility is not None and "/api/models/" in url:
-                    raise visibility
+                if "/api/models/" in url and (error := next(failures, visibility)) is not None:
+                    raise error
                 answer = {}  # public repository and no extra trackers
             else:
                 self.fail(f"unexpected request: {url}")
@@ -204,9 +209,29 @@ class WorkerStatus(unittest.TestCase):
                 self.assertEqual((row["last_result"], row["last_repo"]), (phase, "org/model"))
                 self.assertEqual((row["retries"], row["retry_seconds"]), (0, None))
 
+    def test_a_file_of_one_range_takes_one_request(self):
+        events, _err = self.run_job((200, {"ok": True, "status": "approved"}))
+        self.assertEqual(events[-1]["phase"], "listed")
+        self.assertEqual(self.requests("/resolve/"), 1)
+
+    def test_a_temporary_failure_of_the_public_check_does_not_cost_the_job(self):
+        busy = HTTPError("https://huggingface.co/api/models/org/model", 503, "busy", {}, None)
+        with mock.patch.object(hf_file, "backoff", return_value=0.0):
+            events, err = self.run_job((200, {"ok": True, "status": "approved"}), failures=[busy, TimeoutError()])
+        self.assertEqual(events[-1]["phase"], "listed")
+        self.assertEqual(self.requests("/api/models/"), 3)
+        self.assertIn("(HTTP 503); refusing to stream unverified. Checking again in 0 s.", err)
+
+    def test_a_long_retry_after_gives_the_job_back_at_once(self):
+        busy = HTTPError("https://huggingface.co/api/models/org/model", 429, "busy", {"Retry-After": "31"}, None)
+        self.run_job((200, {}), expected=1, visibility=busy)
+        self.assertEqual(self.requests("/api/models/"), 1)
+        self.assertTrue(any(b'"release": true' in (call.args[0].data or b"") for call in self.http.call_args_list))
+
     def test_unverifiable_hugging_face_repo_reports_the_http_status(self):
-        for code in (401, 404):
+        for code in (401, 403, 404, 410):
             with self.subTest(code=code):
+                self.http.reset_mock()
                 error = HTTPError("https://huggingface.co/api/models/org/model", code, "refused", {}, None)
                 events, _err = self.run_job((200, {}), expected=1, visibility=error)
                 self.assertEqual(
@@ -214,7 +239,8 @@ class WorkerStatus(unittest.TestCase):
                     ("failed", "unreachable", code),
                 )
                 self.assertIn(f"could not verify org/model is public (HTTP {code})", self.exit_code)
-        with self.subTest(timeout=True):
+                self.assertEqual(self.requests("/api/models/"), 1)
+        with self.subTest(timeout=True), mock.patch.object(hf_file, "backoff", return_value=0.0):
             events, _err = self.run_job((200, {}), expected=1, visibility=TimeoutError("timed out"))
             self.assertEqual(
                 (events[-1]["phase"], events[-1]["error"], events[-1]["http_status"]),

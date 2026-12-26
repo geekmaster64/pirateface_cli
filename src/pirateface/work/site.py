@@ -37,14 +37,17 @@ def held_lease_id(answer):
     return lease_id if isinstance(lease_id, str) and LEASE_ID.fullmatch(lease_id) else None
 
 
-def lease(key, name=None, max_bytes=None, *, post=None):
+def lease(key, name=None, max_bytes=None, *, node_id=None, post=None):
     """Take one job. 200 with the job, 204 when nothing is queued. name is an optional lane label.
-    max_bytes caps the model size in bytes (0 = no cap); absent means the server's default cap."""
+    max_bytes caps the model size in bytes (0 = no cap); absent means the server's default cap.
+    node_id is the Smart Seeding node's identity; it is sent only when this lane belongs to one."""
     body = {}
     if name:
         body["name"] = name
     if max_bytes is not None:
         body["maxBytes"] = max_bytes
+    if node_id:
+        body["nodeId"] = node_id
     return (request if post is None else post)("/api/work/lease", key, body, timeout=120)
 
 

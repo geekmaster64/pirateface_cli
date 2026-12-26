@@ -15,7 +15,7 @@ import sys
 from pathlib import Path
 
 from pirateface.dedupe.candidates import _cache_root, _collect_blobs, _summarize
-from pirateface.dedupe.compare import _apply_dedupe, _find_duplicates, _unpinned_reclaim
+from pirateface.dedupe.compare import _apply_dedupe, _find_duplicates, _per_repo_totals, _shared_totals
 from pirateface.dedupe.hash import _hash_entries
 from pirateface.dedupe.report import _print_report
 
@@ -27,27 +27,17 @@ def run(args):
         return 1
 
     errors = []
+    snapshots = {}
     entries = _collect_blobs(root, errors)
     total_readable, total_store_bytes, store_file_count, per_repo_count = _summarize(entries)
-    shared, by_digest = _hash_entries(entries, errors)
+    shared, by_digest = _hash_entries(entries, errors, snapshots=snapshots)
     dups, per_repo_dups = _find_duplicates(by_digest, shared)
 
     # Blobs with st_nlink > 1 are pinned by another hardlink (e.g. SEEDS/): the
     # inode survives the replacement, so the reclaim is honestly 0. Report them,
     # leave them alone, and never count them as reclaimable.
-    pinned_dups = [d for d in dups if d[4] > 1]
-    reclaim = sum(size for _r, _b, size, _dg, _nl in dups if _nl <= 1)
-    pinned_per_repo = [
-        (digest, blob, size)
-        for digest, files in per_repo_dups.items()
-        for _r, blob, size, nlink in files[1:]
-        if nlink > 1
-    ]
-    per_repo_reclaim = sum(_unpinned_reclaim(files) for files in per_repo_dups.values())
-    pinned_dup_files = len(pinned_dups)
-    pinned_dup_bytes = sum(size for _r, _b, size, _dg, _nl in pinned_dups)
-    pinned_per_repo_files = len(pinned_per_repo)
-    pinned_per_repo_bytes = sum(size for _dg, _b, size in pinned_per_repo)
+    reclaim, pinned_dup_files, pinned_dup_bytes = _shared_totals(dups)
+    per_repo_reclaim, pinned_per_repo_files, pinned_per_repo_bytes = _per_repo_totals(per_repo_dups)
 
     _print_report(
         root,
@@ -83,11 +73,14 @@ def run(args):
         per_repo_reclaim,
         pinned_dup_files,
         pinned_per_repo_files,
+        snapshots=snapshots,
     )
     return 0
 
 
 def register(subparsers):
+    from pirateface.cli.arguments import _nonempty
+
     p = subparsers.add_parser(
         "dedupe",
         help="find duplicate Hugging Face cache blobs (shared store vs old per-repo blobs)",
@@ -95,5 +88,7 @@ def register(subparsers):
         "and with --apply hardlinks them onto the shared blobs. Dry run by default.",
     )
     p.add_argument("--apply", action="store_true", help="hardlink duplicates onto the shared store (default: dry run)")
-    p.add_argument("--cache", help="Hugging Face cache root (default: $HF_HUB_CACHE or ~/.cache/huggingface/hub)")
+    p.add_argument(
+        "--cache", type=_nonempty, help="Hugging Face cache root (default: $HF_HUB_CACHE or ~/.cache/huggingface/hub)"
+    )
     return p
