@@ -165,9 +165,18 @@ class QBittorrent:
         """The client's entry matching any infohash or torrent ID, or None."""
         # qBittorrent ids a hybrid or v2 torrent by its v2 hash cut to 40 digits; full hashes are in infohash_v1/_v2.
         ids = ("hash", "infohash_v1", "infohash_v2")
-        wanted = {str(infohash).casefold() for infohash in infohashes}
+        wanted = {h.casefold() for h in infohashes if isinstance(h, str) and h and h.strip("0")}
+        if not wanted:
+            return None
         return next(
-            (t for t in self.torrents() if wanted.intersection(str(t.get(k, "")).casefold() for k in ids)), None
+            (
+                t
+                for t in self.torrents()
+                if wanted.intersection(
+                    v.casefold() for k in ids if isinstance(v := t.get(k), str) and v and v.strip("0")
+                )
+            ),
+            None,
         )
 
     def has(self, infohash):
@@ -239,6 +248,9 @@ class QBittorrent:
     def add_magnets(self, urls):
         """Add magnet links with qBittorrent's default save path. qBittorrent fetches each one's metadata from
         the swarm, then downloads and seeds it; trackers named in each magnet's `tr` are announced to."""
+        urls = list(urls)
+        if any(not isinstance(u, str) or any(ord(c) < 32 for c in u) for u in urls):
+            raise ValueError("magnet URL contains control characters or newlines")
         b = uuid.uuid4().hex
         body = _multipart_body(b, [(_field(b, "urls"), "\r\n".join(urls))])
         answer = self.call("torrents/add", body=body, content_type=f"multipart/form-data; boundary={b}").strip()
@@ -248,6 +260,8 @@ class QBittorrent:
     def add_magnet(self, magnet, save_dir):
         """Add one magnet with the given save path. qBittorrent fetches its metadata from the swarm and
         seeds it; trackers named in the magnet's `tr` are announced to, and none are added."""
+        if not isinstance(magnet, str) or any(ord(c) < 32 for c in magnet):
+            raise ValueError("magnet URL contains control characters or newlines")
         b = uuid.uuid4().hex
         fields = [
             (_field(b, "savepath"), f"{save_dir}\r\n"),

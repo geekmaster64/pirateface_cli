@@ -3,8 +3,9 @@ every earlier shard byte for byte, so the newest build added over an older build
 shards. The older builds stay in the client and keep seeding."""
 
 from pirateface.client import api
+from pirateface.client.files import Unsafe, files_in
 from pirateface.config import API
-from pirateface.index import INDEX_REPO, NAME, is_build
+from pirateface.index import FILE, INDEX_REPO, NAME, is_build
 from pirateface.seed import clients, package
 
 
@@ -20,8 +21,21 @@ def add_newest(mine):
     if not data:
         print(f"    Magnet index: could not get the newest build from {API}; trying again next run.")
         return
-    data = package.with_trackers(data, [*api.TRACKERS, mine])
-    _, v1, v2, _ = package.info(data)
+    try:
+        entries = files_in(data)
+        orig_name, orig_v1, orig_v2, _ = package.info(data)
+        tracked = package.with_trackers(data, [*api.TRACKERS, mine])
+        name, v1, v2, _ = package.info(tracked)
+    except (Unsafe, RuntimeError, KeyError, TypeError, ValueError, AttributeError):
+        print("    Magnet index: newest build failed safety checks; skipping.")
+        return
+    if (name, v1, v2) != (orig_name, orig_v1, orig_v2):
+        print("    Magnet index: newest build failed safety checks; skipping.")
+        return
+    if name != NAME or not entries or not all(FILE.fullmatch(p) for p, _, _ in entries):
+        print("    Magnet index: newest build has unexpected files; skipping.")
+        return
+    data = tracked
     for client in clients.running():
         folders = [folder for folder, urls, paths in client.torrents_named(NAME) if is_build(urls, paths)]
         if not folders:

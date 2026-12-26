@@ -23,11 +23,21 @@ class NoRedirects(urllib.request.HTTPRedirectHandler):
         return None
 
 
+_ALLOWED_SCHEMES = ("http", "https")
+
+
+def _check_http_url(url):
+    scheme = urllib.parse.urlsplit(url).scheme.lower()
+    if scheme not in _ALLOWED_SCHEMES:
+        raise ValueError(f"unsupported URL scheme: {scheme or '(none)'}")
+
+
 class SameHostAuth(urllib.request.HTTPRedirectHandler):
     """Follow redirects, but send the bearer token only to the host it was meant for: LFS files redirect to a
     CDN on another host, which needs no token."""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
+        _check_http_url(newurl)
         new = super().redirect_request(req, fp, code, msg, headers, newurl)
         if new and urllib.parse.urlsplit(new.full_url)[:2] != urllib.parse.urlsplit(req.full_url)[:2]:
             new.remove_header("Authorization")
@@ -42,6 +52,7 @@ _OPENERS = {
 
 def open(prepared_request, timeout, policy):
     """Open a prepared Request with the policy's opener. policy is NO_REDIRECTS or SAME_HOST_AUTH."""
+    _check_http_url(prepared_request.full_url)
     return _OPENERS[policy].open(prepared_request, timeout=timeout)
 
 

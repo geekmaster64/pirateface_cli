@@ -163,9 +163,17 @@ class Spill:
     def find(self, *infohashes):
         """The client's entry matching any infohash or torrent ID, or None."""
         ids = ("hash", "infohash_v1", "infohash_v2")
-        wanted = {str(infohash).casefold() for infohash in infohashes}
+        wanted = {h.casefold() for h in infohashes if isinstance(h, str) and h and h.strip("0")}
+        if not wanted:
+            return None
         return next(
-            (t for t in self.torrents() if wanted.intersection(str(t.get(k, "")).casefold() for k in ids)),
+            (
+                t
+                for t in self.torrents()
+                if wanted.intersection(
+                    v.casefold() for k in ids if isinstance(v := t.get(k), str) and v and v.strip("0")
+                )
+            ),
             None,
         )
 

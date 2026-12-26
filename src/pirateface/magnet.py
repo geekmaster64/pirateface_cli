@@ -31,6 +31,8 @@ _CHECKING = (lt.torrent_status.checking_files, lt.torrent_status.checking_resume
 def target_magnet(target):
     """A magnet URI for `target`, or None if it is not a magnet or a bare infohash."""
     t = (target or "").strip()
+    if any(ord(c) < 32 for c in t):
+        return None
     if MAGNET_RE.match(t):
         try:
             lt.parse_magnet_uri(t)

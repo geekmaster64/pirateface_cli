@@ -1,9 +1,11 @@
 """The upgrade run: rebuild, send, seed, switch."""
 
 import base64
+import re
 
 from pirateface import ui
 from pirateface.client import api
+from pirateface.client.files import Unsafe, files_in
 from pirateface.config import API
 from pirateface.seed import hybrid, package, user
 from pirateface.seed.per_file.command import seed_model
@@ -12,6 +14,8 @@ from pirateface.seed.user import SeedError
 from .models import _qbittorrent
 from .plan import complete_copy, listed_v1, replacement
 from .report import _report_mine
+
+_INFOHASH = re.compile(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}")
 
 
 def build_hybrid(name, folder, files, trackers):
@@ -95,13 +99,32 @@ def upgrade_mine():
 
 def switch(qbt, t, status, trackers):
     """Add the replacement on t's files (unless there already), then drop t. False if it can't be done safely."""
-    new = status["supersededBy"]
+    new = status.get("supersededBy")
+    if not isinstance(new, str) or not _INFOHASH.fullmatch(new):
+        print(f"    Skipped {t['name']}: invalid replacement infohash")
+        return False
+    existing = {
+        h.casefold() for h in (t.get("hash"), t.get("infohash_v1"), t.get("infohash_v2")) if isinstance(h, str) and h
+    }
+    if new.casefold() in existing or (len(new) == 64 and new[:40].casefold() in existing):
+        print(f"    Skipped {t['name']}: replacement matches existing torrent")
+        return False
     if not qbt.has(new):
         data = api.download(f"/api/torrents/{new}.torrent")
-        if not data or package.info(data)[0] != t["name"]:  # another name would download everything again
+        if not data:
             print(f"    Skipped {t['name']}: get its replacement at {API}/{status.get('repo')}")
             return False
-        qbt.add(package.with_trackers(data, trackers), t["save_path"])
+        try:
+            files_in(data)
+            tracked = package.with_trackers(data, trackers)
+            name, v1, v2, _ = package.info(tracked)
+        except (Unsafe, RuntimeError, KeyError, TypeError, ValueError, AttributeError):
+            print(f"    Skipped {t['name']}: replacement torrent failed safety checks")
+            return False
+        if name != t["name"] or new.casefold() not in {h.casefold() for h in (v1, v2) if h}:
+            print(f"    Skipped {t['name']}: get its replacement at {API}/{status.get('repo')}")
+            return False
+        qbt.add(tracked, t["save_path"])
     qbt.remove(t["hash"])
     return True
 
