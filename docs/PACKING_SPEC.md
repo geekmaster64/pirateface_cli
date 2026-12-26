@@ -2,17 +2,6 @@
 
 Help keep open-weight models free: install with `uv tool install pirateface` and seed with `pirateface seed --budget 10GiB`.
 
-## Changes from v1.1
-
-Only the pad path rule in Section 5 is narrower. v1.1 allowed two pad path conventions: numbered (`.pad/<n>-<length>`) and bare (`.pad/<length>`). v1.2 allows only the numbered one and defines how `n` counts. The v1.1 text is [this file at tag `v0.3.22`](https://github.com/pirateface/pirateface_cli/blob/v0.3.22/docs/PACKING_SPEC.md).
-
-- `info.name`, file selection, sort order, piece length and hashing are the same as in v1.1.
-- Every v1.2 torrent is also a valid v1.1 torrent with the same infohashes.
-- Existing v1.1 torrents with pads numbered this way are v1.2 torrents. They keep their infohashes and need no re-hash.
-- Torrents with no pads (one file, or every file ends on a piece edge) are v1.2 torrents too and keep their infohashes.
-- Existing v1.1 torrents with bare pads stay valid v1.1 torrents, but they are not v1.2 torrents.
-- The Python example in the v1.1 document numbered pads by the position of the real file. The number differs when a piece-aligned or 0-byte file comes before a padded one, and torrents numbered that way are not v1.2 torrents. pf itself never numbered pads that way.
-
 ## Overview
 
 This standard makes independent tools produce the same torrent from the same model folder.

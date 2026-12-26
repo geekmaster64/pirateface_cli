@@ -32,7 +32,7 @@ from pathlib import Path
 CURRENT = "v1.2.json"  # the packing version pf must follow
 # The site publishes this file from main, so an edit is public at once. SHA-256 of its text without the one part that
 # may change, the version of pf in the User-Agent example (see USER_AGENT).
-SPEC_TEXT = ("docs/PACKING_SPEC.md", "774f4ee0671175919cbd09792ca51c0a1703d90354705ef981293c94c2213bd1")
+SPEC_TEXT = ("docs/PACKING_SPEC.md", "04cd92ec31789cf8ce7ef23838de71b2f283c8361a7cab57cdc7d1598be3caa0")
 THREADS = (1, 4)
 CONSENT = ("--include-key-files",)  # options of pf submit and pf seed; passed to a pf that has them
 REFUSAL = """\
