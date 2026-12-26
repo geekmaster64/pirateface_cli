@@ -1,5 +1,6 @@
 """A torrent libtorrent rejects is not fetched again this run. A stall is, until parking sets it aside."""
 
+import errno
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -10,6 +11,7 @@ from unittest import mock
 
 import libtorrent as lt
 
+from pirateface.client.torrent.helpers import _torrent_error
 from pirateface.fleet import apply, download, runner
 from pirateface.fleet.apply import Stalls, decide
 from pirateface.fleet.plan import Plan, PlanFile, PlanModel
@@ -68,6 +70,26 @@ class RejectedFlag(unittest.TestCase):
         self.assertTrue(refused.rejected)
         self.assertFalse(stalled.rejected)
         self.assertIn("0 of 1 files are on disk", str(refused))
+
+    def test_a_storage_error_is_retriable_and_a_permanent_rejection_is_not(self):
+        retriable = [
+            RuntimeError("torrent error: No space left on device"),
+            RuntimeError("torrent error: Permission denied"),
+            RuntimeError("torrent error: Input/output error"),
+            RuntimeError("torrent error: Read-only file system"),
+            _torrent_error(lt.error_code(errno.ENOSPC, lt.system_category())),
+            _torrent_error(lt.error_code(errno.EACCES, lt.system_category())),
+        ]
+        for cause in retriable:
+            self.assertFalse(_error(cause).rejected, cause)
+        permanent = [
+            RuntimeError("torrent error: v1 and v2 hashes do not describe the same data"),
+            RuntimeError("torrent error: mismatching info-hash"),
+            RuntimeError("torrent error: missing or invalid 'info' section in torrent file"),
+            _torrent_error(lt.error_code(217, lt.libtorrent_category())),
+        ]
+        for cause in permanent:
+            self.assertTrue(_error(cause).rejected, cause)
 
     def test_a_rejected_infohash_is_skipped_on_the_next_plan_and_a_stall_is_not(self):
         bad, stall, good = "aa" * 20, "bb" * 20, "cc" * 20

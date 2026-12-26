@@ -3,6 +3,14 @@
 import time
 
 
+def _torrent_error(errc):
+    """The RuntimeError for a libtorrent torrent error, carrying the error code so callers can tell a rejected
+    torrent from a storage or filesystem error that a retry may get past."""
+    error = RuntimeError(f"torrent error: {errc.message()}")
+    error.errc = errc
+    return error
+
+
 def _wait_until(condition, timeout, on_timeout, *, sleep):
     """Poll until condition() is true or timeout passes, raising or calling on_timeout at the deadline."""
     deadline = time.monotonic() + timeout

@@ -205,6 +205,83 @@ def _stop_wanting(h, ti):
         h.prioritize_pieces([0] * ti.num_pieces())
 
 
+# libtorrent errors that reject the torrent itself: trying the same .torrent again fails the same way.
+# Storage, filesystem and network errors are absent: a later pass may get past a full disk, a permission
+# problem or a dropped connection.
+_RETRIABLE_ERROR_FRAGMENTS = (
+    "no space left",
+    "disk full",
+    "disk quota",
+    "quota exceeded",
+    "permission denied",
+    "operation not permitted",
+    "read-only file system",
+    "input/output error",
+    "i/o error",
+    "too many open files",
+    "file name too long",
+    "stale file handle",
+    "remote i/o error",
+    "no such file or directory",
+    "cannot allocate memory",
+    "out of memory",
+    "out of resources",
+    "timed out",
+    "timeout",
+    "connection refused",
+    "connection reset",
+    "network is unreachable",
+    "host is down",
+    "no route to host",
+)
+_PERMANENT_REJECTION_FRAGMENTS = (
+    "hashes do not describe the same data",
+    "file metadata does not match",
+    "info-hash",
+    "hash",
+    "bencode",
+    "metadata",
+    "torrent file",
+    "meta version",
+    "file tree",
+    "piece layer",
+    "root hash",
+    "pad attribute",
+    "piece hashes",
+    "'info' section",
+    "'info' entry",
+    "'piece length'",
+    "'name' of torrent",
+    "invalid length of torrent",
+    "collides with file",
+    "duplicate filenames",
+    "invalid file format",
+    "corrupt",
+    "parse",
+)
+# libtorrent error categories that describe the host, not the torrent: retrying them can succeed.
+_RETRIABLE_ERROR_CATEGORIES = {"system", "generic", "http", "upnp", "i2p error", "socks"}
+
+
+def _is_permanent_rejection(cause):
+    """Whether libtorrent refused the torrent itself, so the same bytes fail again until the .torrent changes.
+    Filesystem, storage and network errors stay retriable: the next pass may get past them."""
+    errc = getattr(cause, "errc", None)
+    if errc is not None:
+        try:
+            if errc.category().name() in _RETRIABLE_ERROR_CATEGORIES:
+                return False
+        except (AttributeError, TypeError):
+            pass
+    text = str(cause).strip()
+    if not text.lower().startswith("torrent error:"):
+        return False
+    detail = text.removeprefix("torrent error:").strip().lower()
+    if any(fragment in detail for fragment in _RETRIABLE_ERROR_FRAGMENTS):
+        return False
+    return any(fragment in detail for fragment in _PERMANENT_REJECTION_FRAGMENTS)
+
+
 def _stall_error(model, fleet_dir, h, ti, pairs, cause):
     """Build the FetchError for a stalled fetch, recording the files already whole and the partials on disk."""
     _stop_wanting(h, ti)
@@ -213,9 +290,8 @@ def _stall_error(model, fleet_dir, h, ti, pairs, cause):
     folder = store.torrent_dir(fleet_dir, model.infohash) / ti.name()
     states = [(file, progress[i], progress[i] >= sizes.file_size(i)) for file, i in pairs]
     error = _incomplete(f"{model.repo_id}: {cause}", folder, states, h.status().state in _CHECKING)
-    # "torrent error:" is libtorrent's errc, including "v1 and v2 hashes do not describe the same data".
-    # A stall is a timeout and can clear; this cannot, until the .torrent changes.
-    error.rejected = str(cause).startswith("torrent error:")
+    # A stall is a timeout and can clear; a permanent torrent rejection cannot until the .torrent changes.
+    error.rejected = _is_permanent_rejection(cause)
     return error
 
 
