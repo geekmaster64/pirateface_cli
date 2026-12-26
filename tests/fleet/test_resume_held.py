@@ -88,6 +88,7 @@ class _HeldTorrent(unittest.TestCase):
                 "enable_lsd": False,
                 "enable_upnp": False,
                 "enable_natpmp": False,
+                "enable_outgoing_utp": False,  # a peer that does not answer over uTP is tried over TCP 15 s later
                 "min_reconnect_time": 0,  # a first connection made too early is tried again at once
                 "max_failcount": 1000,
                 "alert_mask": lt.alert.category_t.status_notification | lt.alert.category_t.storage_notification,
@@ -379,15 +380,88 @@ class ResumeHeldTests(_HeldTorrent):
 
     def test_a_stall_without_any_bytes_keeps_the_torrent_trusted(self):
         self._check()
-
-        def stall(*_args, **_kwargs):
-            yield False
-            raise TimeoutError("stalled")
-
-        with mock.patch.object(download, "watch_download", stall):
+        with self._stall_without_bytes():
             self._fetch({"config.json": 2}, self._session())
         self._wait_for(lambda: self.handles[self.ih].status().state in resume._COMPLETE)
         self.assertEqual(save_resume(self.fleet, self.held, self.handles), 1)
+
+    def test_a_changed_part_file_is_not_trusted_after_a_stall(self):
+        self._lose_the_part_file(self._flip, self._stall_without_bytes())
+
+    def test_a_deleted_part_file_is_not_trusted_after_a_stall(self):
+        self._lose_the_part_file(Path.unlink, self._stall_without_bytes())
+
+    def test_a_changed_part_file_is_not_trusted_after_another_fetch(self):
+        self._lose_the_part_file(self._flip)
+
+    def test_a_deleted_part_file_is_not_trusted_after_another_fetch(self):
+        self._lose_the_part_file(Path.unlink)
+
+    def test_an_unchanged_part_file_stays_trusted(self):
+        _part, seed = self._fetch_with_a_part_file()
+        seed.pause()  # else it may send bytes of z.bin before the stall
+        self._wait_for(lambda: self.handles[self.ih].status().num_peers == 0)
+        with self._stall_without_bytes():
+            self._fetch({"z.bin": PIECE}, self._session())
+        self._wait_for(lambda: self.handles[self.ih].status().state in resume._COMPLETE)
+        self.assertEqual(save_resume(self.fleet, self.held, self.handles), 1)
+        self.assertNotIn(lt.torrent_status.checking_files, self._restart())
+
+    def test_a_torrent_file_named_like_a_part_file_keeps_its_record(self):
+        ti, path = self._record({"notes.parts": b"good"})
+        path.write_bytes(b"bad, and longer")
+        resume.expect_fetched(self.fleet, self.ih, ti, unsure=())
+        self.assertNotEqual(resume._expected[self.fleet, self.ih], resume._snapshot(self.fleet, self.ih, ti))
+
+    def test_a_file_from_before_a_failed_fetch_is_unsure_after_it(self):
+        ti, path = self._record({"x.bin": b"half"})
+        for ended in ({"unsure": [0]}, {"fetched": [0]}):  # a later fetch does not make it good again
+            resume.expect_fetched(self.fleet, self.ih, ti, **ended)
+            self.assertEqual(resume._expected[self.fleet, self.ih]["Name/x.bin"], resume._UNSURE)
+        self.assertTrue(path.is_file())
+
+    def test_what_a_failed_fetch_left_with_less_than_a_piece_is_not_recorded(self):
+        ti, path = self._record({"x.bin": b"half"}, before=lambda path: path.unlink())
+        path.write_bytes(b"half")
+        for ended in ({"unsure": []}, {"fetched": [0]}):
+            resume.expect_fetched(self.fleet, self.ih, ti, **ended)
+            self.assertNotEqual(resume._expected[self.fleet, self.ih], resume._snapshot(self.fleet, self.ih, ti))
+
+    def test_a_file_gone_before_its_fetch_ended_is_not_trusted(self):
+        ti, _path = self._record({"x.bin": b"half"}, before=lambda path: path.unlink())
+        resume.expect_fetched(self.fleet, self.ih, ti, fetched=[0])
+        self.assertNotEqual(resume._expected[self.fleet, self.ih], resume._snapshot(self.fleet, self.ih, ti))
+
+    def test_a_released_torrent_leaves_no_record(self):
+        self._check()
+        client = runner.Session(self.fleet)
+        client.handles = self.handles
+        with self.site(self.data):
+            client.release(self.ih)
+        self.assertNotIn((self.fleet, self.ih), resume._expected)
+
+    def test_a_torrent_added_by_magnet_takes_over_no_record(self):
+        ti = lt.torrent_info(self.data)
+        resume.expect(self.fleet, self.ih, ti)
+        with self.site(None):
+            for _ in download._open_handle(
+                SimpleNamespace(infohash=self.ih, repo_id="org/Name"), self.fleet, self.handles
+            ):
+                time.sleep(0.01)
+        self.assertNotIn((self.fleet, self.ih), resume._expected)
+        resume.expect(self.fleet, self.ih, ti)
+        resume.prepare(lt.add_torrent_params(), self.fleet, self.ih)
+        self.assertNotIn((self.fleet, self.ih), resume._expected)
+
+    @unittest.skipUnless(os.name == "posix", "Windows needs a privilege to make a symlink")
+    def test_a_linked_resume_folder_is_not_cleaned(self):
+        behind = Path(self.tmp.name) / "elsewhere"
+        behind.mkdir()
+        theirs = behind / f"{'b' * 40}.resume"
+        theirs.write_bytes(b"x")
+        (self.fleet / RESUME_DIR).symlink_to(behind, target_is_directory=True)
+        prune_resume(self.fleet, self.held)
+        self.assertTrue(theirs.is_file())
 
     def test_restored_params_keep_the_new_trackers_and_refuse_another_torrent(self):
         self._save()
@@ -410,6 +484,67 @@ class ResumeHeldTests(_HeldTorrent):
 
         watch = download.watch_download
         return mock.patch.object(download, "watch_download", stall)
+
+    def _stall_without_bytes(self):
+        def stall(*_args, **_kwargs):
+            yield False
+            raise TimeoutError("stalled")
+
+        return mock.patch.object(download, "watch_download", stall)
+
+    def _flip(self, path):
+        """Another last byte, at another modification time."""
+        before, data = path.stat().st_mtime_ns, path.read_bytes()
+        path.write_bytes(data[:-1] + bytes([data[-1] ^ 255]))
+        os.utime(path, ns=(before, before + 1_000_000_000))
+
+    def _torrent_of(self, files):
+        """A v1 torrent without padding, so that files share pieces, in place of the usual one."""
+        src = Path(tempfile.mkdtemp(dir=self.tmp.name)) / "Name"
+        src.mkdir()
+        fs = lt.file_storage()
+        for name, data in files.items():
+            (src / name).write_bytes(data)
+            fs.add_file(f"Name/{name}", len(data))
+        ct = lt.create_torrent(fs, PIECE, flags=lt.create_torrent.v1_only)
+        lt.set_piece_hashes(ct, str(src.parent))
+        self.data = lt.bencode(ct.generate())
+        self.ih = str(lt.torrent_info(self.data).info_hashes().v1)
+        self.saved = self.fleet / RESUME_DIR / f"{self.ih}.resume"
+        return src.parent
+
+    def _record(self, files, before=lambda path: None):
+        """(torrent, path of its one file), recorded as it is on disk after before(path)."""
+        source = self._torrent_of(files)
+        shutil.copytree(source / "Name", self.fleet / self.ih / "Name")
+        path = self.fleet / self.ih / "Name" / next(iter(files))
+        before(path)
+        ti = lt.torrent_info(self.data)
+        resume.expect(self.fleet, self.ih, ti)
+        return ti, path
+
+    def _fetch_with_a_part_file(self):
+        """Fetch x.bin, whose last piece also has bytes of y.bin, which is not wanted: (its part file, a seed)."""
+        self._new_session()
+        size = PIECE + PIECE // 2
+        source = self._torrent_of({"x.bin": os.urandom(size), "y.bin": os.urandom(size), "z.bin": os.urandom(PIECE)})
+        self.held.entries = []
+        alerts.start_pump(self.session, False)
+        self.pump = True
+        seed = self._seed_session(source)
+        self._fetch({"x.bin": size}, seed)
+        [part] = (self.fleet / self.ih).glob(".*.parts")
+        self.assertEqual(save_resume(self.fleet, self.held, self.handles), 1)
+        self.saved.unlink()
+        return part, seed
+
+    def _lose_the_part_file(self, change, fetching=None):
+        part, seed = self._fetch_with_a_part_file()
+        change(part)
+        with fetching or contextlib.nullcontext():
+            self._fetch({"z.bin": PIECE}, seed)
+        self._wait_for(lambda: self.handles[self.ih].status().state in resume._COMPLETE)
+        self.assertEqual(save_resume(self.fleet, self.held, self.handles), 0)
 
     def _lose_before_the_stall(self, change):
         """A file arrives whole and changes while its fetch still runs; then the fetch stalls."""

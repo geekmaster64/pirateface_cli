@@ -114,6 +114,7 @@ class Session:
 
     def release(self, infohash):
         """Stop seeding a torrent nothing is held of."""
+        forget(self.fleet_dir, infohash)
         handle = self.handles.pop(infohash, None)
         if handle is not None:
             with contextlib.suppress(Exception):

@@ -26,22 +26,35 @@ def expect(fleet_dir, infohash, ti):
 
 
 def forget(fleet_dir, infohash):
-    """Drop the record of a torrent whose check began before it was taken."""
+    """Drop the record of a torrent that left the session, or whose check may begin before a new one is taken."""
     _expected.pop((fleet_dir, infohash), None)
 
 
-def expect_fetched(fleet_dir, infohash, ti, unsure=()):
-    """After a fetch, record the files it created. A file that was there before keeps its old record: if it differs
-    now, the fetch may have completed it or something else changed it, so the next start checks the torrent.
-    unsure: the indexes of the files that a fetch which ended early has bytes of. One of them may have changed or gone
-    since those bytes were verified, so what is there now is not recorded as good: the next start checks the torrent."""
-    old = _expected.get((fleet_dir, infohash))
-    if old is not None:
-        now = _snapshot(fleet_dir, infohash, ti)
-        now.update((Path(ti.files().file_path(i)).as_posix(), _UNSURE) for i in unsure)
-        _expected[fleet_dir, infohash] = {
-            path: record if path.endswith(".parts") else old.get(path) or record for path, record in now.items()
-        }
+def expect_fetched(fleet_dir, infohash, ti, fetched=(), unsure=()):
+    """After a fetch, add the files it created to the record. What was recorded before stays as it is, also for a part
+    file, and also when it is gone: if it differs now, the fetch may have written it or something else changed it, so
+    the next start checks the torrent.
+    fetched: the indexes of the files a fetch got whole. unsure: those that a fetch which ended early has bytes of.
+    These, and any file such a fetch left behind, may have changed or gone since their bytes were verified, so nothing
+    on disk counts as good for them."""
+    files = _expected.get((fleet_dir, infohash))
+    if files is None:
+        return
+    now, fs = _snapshot(fleet_dir, infohash, ti), ti.files()
+    if not fetched:
+        files.update((_name(fs, i), _UNSURE) for i in unsure)
+        files.update((path, _UNSURE) for path, record in now.items() if record and not files.get(path))
+        return
+    for i in fetched:
+        path = _name(fs, i)
+        if not files.get(path):
+            files[path] = now[path] or (_UNSURE if fs.file_size(i) else None)  # gone already, or empty and never made
+    for path in now.keys() - files.keys():  # a part file: every file of the torrent is in the record
+        files[path] = now[path]
+
+
+def _name(fs, i):
+    return Path(fs.file_path(i)).as_posix()
 
 
 def save_resume(fleet_dir, held, handles):
@@ -88,6 +101,7 @@ def _save_one(fleet_dir, infohash, handle):
 def prepare(atp, fleet_dir, infohash):
     """(the params to add a held torrent with, whether saved resume data spares its files the check)."""
     if atp.ti is None:
+        forget(fleet_dir, infohash)
         return atp, False
     if resumed := attach_resume(atp, fleet_dir, infohash):
         return resumed, True
@@ -118,8 +132,11 @@ def attach_resume(atp, fleet_dir, infohash):
 
 def prune_resume(fleet_dir, held):
     """Delete resume files of torrents no longer held, and temp files a killed save left."""
+    folder = fleet_dir / RESUME_DIR
+    if folder.is_symlink():  # what is behind it is the user's
+        return
     keep = {_path(fleet_dir, entry.infohash) for entry in held.entries}
-    for path in (fleet_dir / RESUME_DIR).glob("*"):
+    for path in folder.glob("*"):
         if path not in keep and is_resume_data(fleet_dir, path):
             path.unlink(missing_ok=True)
 

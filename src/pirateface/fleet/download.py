@@ -139,6 +139,8 @@ def _open_handle(model, fleet_dir, handles):
         atp.flags |= lt.torrent_flags.default_dont_download
         if atp.ti is not None:
             resume.expect(fleet_dir, model.infohash, atp.ti)
+        else:  # its files are checked once a peer sends the file list, without a record of them from before
+            resume.forget(fleet_dir, model.infohash)
         handles[model.infohash] = hash_trees.add(atp)
     h = handles[model.infohash]
     if learns:
@@ -287,5 +289,6 @@ def _fetch_files(model, files, fleet_dir, handles, h, created, sharing, started)
         yield from _in_background(alerts.flush_to_disk, h)
         whole = True
     finally:
-        resume.expect_fetched(fleet_dir, model.infohash, ti, () if whole else _arrived(h, indices))
+        got = {"fetched": indices} if whole else {"unsure": _arrived(h, indices)}
+        resume.expect_fetched(fleet_dir, model.infohash, ti, **got)
     return ti.name(), tuple(file for file, _ in pairs)
