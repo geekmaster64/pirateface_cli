@@ -5,6 +5,7 @@ import getpass
 import re
 import sys
 
+from pirateface._internal.atomic import write_bytes
 from pirateface._internal.key import KEY_FILE, read_key
 from pirateface.client import api
 from pirateface.config import API, MAX_UPLOAD_BYTES, TORRENT_OVERSIZE_MESSAGE
@@ -50,14 +51,11 @@ def load_key():
         raise SeedError("that doesn't look like a Pirate Face key (starts with pfct_)")
     KEY_FILE.parent.mkdir(parents=True, exist_ok=True)
     # The key is a credential: the dir is created owner-only when the CLI creates it, and the file is
-    # forced to 0600 on every write (a pre-existing loose-mode file must not keep it). chmod is a no-op
-    # on Windows (the umask is not honored there), as the rest of the code relies on.
+    # written atomically via temp file + rename with mode 0600 so an existing loose file or symlink is
+    # never written through. chmod is a no-op on Windows (the umask is not honored there).
     with contextlib.suppress(OSError):
         KEY_FILE.parent.chmod(0o700)
-    KEY_FILE.touch(mode=0o600)
-    KEY_FILE.write_text(key + "\n")
-    with contextlib.suppress(OSError):
-        KEY_FILE.chmod(0o600)
+    write_bytes(KEY_FILE, (key + "\n").encode("utf-8"), mode=0o600)
     print(f"    Saved to {KEY_FILE}")
     return key
 

@@ -29,10 +29,10 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-CURRENT = "v1.1.json"  # the packing version pf must follow
+CURRENT = "v1.2.json"  # the packing version pf must follow
 # The site publishes this file from main, so an edit is public at once. SHA-256 of its text without the one part that
 # may change, the version of pf in the User-Agent example (see USER_AGENT).
-SPEC_TEXT = ("docs/PACKING_SPEC.md", "c70584a406ee8cd3da2129a279d3b03de166b844cade7be1e64c592bf581eee9")
+SPEC_TEXT = ("docs/PACKING_SPEC.md", "04cd92ec31789cf8ce7ef23838de71b2f283c8361a7cab57cdc7d1598be3caa0")
 THREADS = (1, 4)
 CONSENT = ("--include-key-files",)  # options of pf submit and pf seed; passed to a pf that has them
 REFUSAL = """\
@@ -181,7 +181,7 @@ def run_pf(pf, case, flow, threads, consent):
         else:
             folder = root / "in" / case["repo"].rpartition("/")[2]
             write_files(case["files"], folder)
-            revision = ["--revision", case["revision"]] if case["revision"] else []
+            revision = ["--revision", case["revision"]] if case["revision"] else ["--direct"]
             if flow == "submit":
                 command = [
                     "submit",
@@ -225,7 +225,8 @@ def run_all(pf, cases):
         runs = {
             (case["id"], flow, threads): pool.submit(run_pf, pf, case, flow, threads, consent)
             for case in sorted(cases, key=lambda c: -sum(f["size"] for f in c["files"]))  # the longest first
-            for flow in case["flows"]
+            # Without a commit it is a purely local folder, which only pf submit --direct packs.
+            for flow in (case["flows"] if case["revision"] else ["submit"])
             for threads in THREADS
         }
         return {key: run.result() for key, run in runs.items()}

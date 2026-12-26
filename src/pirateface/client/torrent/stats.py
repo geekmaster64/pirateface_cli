@@ -8,6 +8,35 @@ from pirateface import ui
 from pirateface.client.torrent.state import _handles, _lock, _wanted
 
 
+def _wanted_progress(h, wanted):
+    """(files done, bytes done, bytes in total) over the wanted files."""
+    fs = h.torrent_file().files()
+    progress = h.file_progress(lt.torrent_handle.piece_granularity)
+    total = sum(fs.file_size(i) for i in wanted)
+    done = sum(min(progress[i], fs.file_size(i)) for i in wanted)
+    files_done = sum(progress[i] >= fs.file_size(i) for i in wanted)
+    return files_done, done, total
+
+
+def _note_senders(h, sent, last_seen, now):
+    """Update sent (connection -> bytes) and, for each source that sent more since, last_seen."""
+    for p in h.get_peer_info():
+        conn = tuple(p.ip)
+        if p.total_download > sent.get(conn, 0):
+            last_seen[(conn[0], p.connection_type != lt.peer_info.standard_bittorrent)] = now
+        sent[conn] = p.total_download
+
+
+def _recent_sources_label(last_seen, now, recent):
+    active = [web for (_, web), t in last_seen.items() if now - t < recent]
+    return ui.sources_label(any(active), active.count(False))
+
+
+def _close_bar(bar):
+    if bar is not None:
+        bar.close()
+
+
 def _show_status(repo_id, h, every=0.5, recent=3.0):
     """Sources = who sent bytes recently, not who is connected: the web seed reconnects per file and flickers."""
     sent = {}
@@ -21,27 +50,16 @@ def _show_status(repo_id, h, every=0.5, recent=3.0):
                 current = _handles.get(repo_id)
             # Stop if this handle was replaced (e.g. re-added after going finished).
             if current is not h:
-                if bar is not None:
-                    bar.close()
+                _close_bar(bar)
                 return
-            fs = h.torrent_file().files()
-            progress = h.file_progress(lt.torrent_handle.piece_granularity)
-            total = sum(fs.file_size(i) for i in wanted)
-            done = sum(min(progress[i], fs.file_size(i)) for i in wanted)
-            files_done = sum(progress[i] >= fs.file_size(i) for i in wanted)
+            files_done, done, total = _wanted_progress(h, wanted)
             if not wanted or files_done == len(wanted):
-                if bar is not None:
-                    bar.close()
-                    bar = None
+                _close_bar(bar)
+                bar = None
                 continue
             now = time.monotonic()
-            for p in h.get_peer_info():
-                conn = tuple(p.ip)
-                if p.total_download > sent.get(conn, 0):
-                    last_seen[(conn[0], p.connection_type != lt.peer_info.standard_bittorrent)] = now
-                sent[conn] = p.total_download
-            active = [web for (_, web), t in last_seen.items() if now - t < recent]
-            label = ui.sources_label(any(active), active.count(False))
+            _note_senders(h, sent, last_seen, now)
+            label = _recent_sources_label(last_seen, now, recent)
             if bar is None:
                 bar = ui.repo_progress(repo_id)
             bar.total, bar.n = total, done
@@ -52,8 +70,7 @@ def _show_status(repo_id, h, every=0.5, recent=3.0):
         except Exception:
             # The handle can disappear while this thread is reading it; the download
             # thread reports real failures, so stop quietly here.
-            if bar is not None:
-                bar.close()
+            _close_bar(bar)
             return
 
 

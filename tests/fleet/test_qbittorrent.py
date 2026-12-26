@@ -52,7 +52,7 @@ def _torrent():
     root.mkdir()
     for path, data in FILES.items():
         (root / path).write_bytes(data)
-    data, v1, v2 = hybrid.build(root, ["udp://tracker.test:6969/announce"])
+    data, v1, v2 = hybrid.build(root, ["udp://tracker.test:6969/announce"], list(FILES))
     return data, v1, v2, "acme-model"
 
 
@@ -868,7 +868,7 @@ def _other_torrent():
     root.mkdir()
     (root / "x.bin").write_bytes(b"X" * 2000)
     (root / "y.bin").write_bytes(b"Y" * 2000)
-    data, v1, _ = hybrid.build(root, ["udp://tracker.test:6969/announce"])
+    data, v1, _ = hybrid.build(root, ["udp://tracker.test:6969/announce"], ["x.bin", "y.bin"])
     return data, v1
 
 

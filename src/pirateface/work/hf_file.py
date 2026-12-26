@@ -309,7 +309,11 @@ class Download:
     def _check(self, answer):
         """Refuse an answer that is not the bytes from here on of a file of the leased size."""
         if answer.status == 200 and self.at == 0:
-            total = int(answer.headers.get("Content-Length") or self.size)
+            raw = answer.headers.get("Content-Length")
+            try:
+                total = int(raw) if raw else self.size
+            except ValueError:
+                raise WorkError(f"{self.path}: Hugging Face gave its size as {raw!r}, not a number.") from None
         else:
             match = _CONTENT_RANGE.fullmatch(answer.headers.get("Content-Range") or "")
             if answer.status != 206 or not match or int(match[1]) != self.at:

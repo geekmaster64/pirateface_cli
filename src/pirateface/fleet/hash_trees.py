@@ -16,7 +16,7 @@ import libtorrent as lt
 
 from pirateface._internal.atomic import write_bytes
 from pirateface.client import alerts
-from pirateface.client.torrent.session import _get_session
+from pirateface.client.torrent.session import _get_session, apply_torrent_flags
 from pirateface.client.torrent.state import CACHE_DIR
 from pirateface.magnet import _CHECKING
 
@@ -88,7 +88,7 @@ class Handle:
 
     def open(self, atp):
         atp.download_limit = self.rate or -1
-        self.raw = _get_session().add_torrent(atp)
+        self.raw = _get_session().add_torrent(apply_torrent_flags(atp))
         self.counted = 0  # bytes received that are not payload
         self.recent = self.received = 0  # the same, since the last step in memory and since the last look
         self.changed = self.raised = time.monotonic()
@@ -226,12 +226,12 @@ def _layer(tree, size, piece_length):
     def known(start, end):
         return (bits >> (count - end) & ((1 << (end - start)) - 1)).bit_count()
 
-    if count < last + size // 16384:
+    blocks = -(-size // 16384)
+    if count < last + blocks:
         return None
     if known(first, first + pieces) == pieces:
         start = known(0, first) * 32
         return tree[b"hashes"][start : start + pieces * 32]
-    blocks = -(-size // 16384)
     return b"" if known(last, last + blocks) == blocks else None
 
 
@@ -257,7 +257,7 @@ class Watch:
         if step >= STEP or now - self.marked > 1:
             self.mark, self.marked = memory, now
             for handle in handles:
-                if step >= STEP and handle.recent * handle.factor * 2 >= step:
+                if step >= STEP and handle.recent * (handle.factor or 0) * 2 >= step:
                     handle.slow_down()
                 handle.recent = 0
         for handle in handles:
@@ -293,6 +293,7 @@ def shrink(infohash, handle, quiet):
 
 
 def _swap(infohash, handle, quiet):
+    """Add the torrent again without its spare trees when they are WORTH it. Returns the bytes given back."""
     handle.received = 0
     raw = handle.raw
     ti, data = raw.torrent_file(), alerts.resume_data(raw)
@@ -302,13 +303,32 @@ def _swap(infohash, handle, quiet):
     trees = params.get(b"trees") or []
     if len(trees) < ti.files().num_files():
         return 0
-    layers = {root: _layer(trees[i], size, ti.piece_length()) for i, root, size in _layered(ti)}
-    complete = None not in layers.values()
-    layers = {root: layer for root, layer in layers.items() if layer}
+    layers, complete = _known_layers(ti, trees)
     if complete:
         with contextlib.suppress(OSError):  # not saved: the next start asks the peers again
             write_bytes(_saved(infohash), lt.bencode(layers))
-    wanted = [any(pair) for pair in zip(raw.get_file_priorities(), raw.file_progress(), strict=True)]
+    spare = _drop_spare_trees(handle, ti, trees, layers, quiet)
+    if quiet:
+        _stop_waiting(handle)
+    if spare >= WORTH:
+        atp = lt.read_resume_data(lt.bencode(params))
+        atp.ti = lt.torrent_info(lt.bencode({b"info": info, b"piece layers": layers}))
+        handle.rate = 0 if complete else handle.slowest()
+        _add_again(handle, atp)
+    handle.complete = complete
+    return spare if spare >= WORTH else 0
+
+
+def _known_layers(ti, trees):
+    """({root: piece hashes} of the files whose trees have them all, whether no file misses any)."""
+    layers = {root: _layer(trees[i], size, ti.piece_length()) for i, root, size in _layered(ti)}
+    return {root: layer for root, layer in layers.items() if layer}, None not in layers.values()
+
+
+def _drop_spare_trees(handle, ti, trees, layers, quiet):
+    """Empty, in trees, those of files nobody asked for; ones that miss hashes only when quiet. Returns the bytes
+    they took, and leaves in handle.unfinished whether any missed hashes."""
+    wanted = [any(pair) for pair in zip(handle.raw.get_file_priorities(), handle.raw.file_progress(), strict=True)]
     spare, handle.unfinished = 0, False
     for i, root, size in _layered(ti):
         if wanted[i] or len(trees[i][b"hashes"]) <= len(layers.get(root, b"")):
@@ -318,16 +338,13 @@ def _swap(infohash, handle, quiet):
             spare += _tree_bytes(size)
         if root not in layers:
             handle.unfinished = True
-    if quiet:  # a peer may never have the rest, or have sent no hashes at all
-        handle.unfinished, handle.patience = False, min(handle.patience * 2, 600)
-        handle.changed = time.monotonic()
-    if spare >= WORTH:
-        atp = lt.read_resume_data(lt.bencode(params))
-        atp.ti = lt.torrent_info(lt.bencode({b"info": info, b"piece layers": layers}))
-        handle.rate = 0 if complete else handle.slowest()
-        _add_again(handle, atp)
-    handle.complete = complete
-    return spare if spare >= WORTH else 0
+    return spare
+
+
+def _stop_waiting(handle):
+    """Give up on missing hashes for now: a peer may never have the rest, or have sent no hashes at all."""
+    handle.unfinished, handle.patience = False, min(handle.patience * 2, 600)
+    handle.changed = time.monotonic()
 
 
 def _libc(name, *args):

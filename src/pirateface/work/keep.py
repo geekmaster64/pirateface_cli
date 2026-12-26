@@ -89,8 +89,9 @@ class Keeper:
     @property
     def entries(self):
         """What the heartbeat reports: the held files libtorrent has checked."""
-        verified = {infohash: self._verified(infohash) for infohash in {entry.infohash for entry in self.held.entries}}
-        return [entry for entry in self.held.entries if entry.path in verified[entry.infohash]]
+        entries = list(self.held.entries)
+        verified = {infohash: self._verified(infohash) for infohash in {entry.infohash for entry in entries}}
+        return [entry for entry in entries if entry.path in verified[entry.infohash]]
 
     def _verified(self, infohash):
         return {path for path, whole in _checked(self.handles.get(infohash)).items() if whole}

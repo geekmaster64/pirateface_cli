@@ -237,8 +237,10 @@ class CompleteFiles(Case):
         del site.torrents[site.torrent]
         for _ in range(2):
             pf = self.start(site, "--budget", "7500K", poll=1, environ={"PF_METADATA_TIMEOUT": "1"})
-            said = "org/big: its .torrent is not available, so its unfinished download keeps 0.00 GB of the budget, in "
-            self.read_until(pf, said, file.parents[1].name)
+            # Not the GB it keeps: rounded, that depends on the file system (APFS on an encrypted volume takes the
+            # half-downloaded b.bin at its full length).
+            said = "org/big: its .torrent is not available, so its unfinished download keeps "
+            self.read_until(pf, said, "GB of the budget, in ", file.parents[1].name)
             self.two_plans_later(site)
             pf.kill()
             pf.wait()

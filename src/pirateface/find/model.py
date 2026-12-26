@@ -18,24 +18,10 @@ from pirateface.config import MIN_FILE_BYTES
 def find(path, out=sys.stdout):
     """Print every listed model whose sha256 the file matches. Exit code: 0 if any found, 1 otherwise."""
     path = Path(path)
-    if not path.is_file():
-        print(f"error: {path} is not a file", file=sys.stderr)
+    if not _identifiable(path):
         return 1
-    try:
-        file_size = path.stat().st_size
-    except OSError as e:
-        print(f"error: {path} is not a file ({e})", file=sys.stderr)
-        return 1
-    if file_size < MIN_FILE_BYTES:
-        print(
-            f"error: {path} is under {MIN_FILE_BYTES // (1 << 20)} MiB; too small to identify by sha256",
-            file=sys.stderr,
-        )
-        return 1
-    try:
-        digest = sha256_file(path)
-    except OSError as e:
-        print(f"error: {path} could not be read ({e})", file=sys.stderr)
+    digest = _digest(path)
+    if digest is None:
         return 1
     print(f"hash: {digest}", file=sys.stderr)
 
@@ -48,9 +34,42 @@ def find(path, out=sys.stdout):
         print("no listed model holds this file", file=sys.stderr)
         return 1
     for row in rows:
-        row_size = row.get("length")
-        size_s = ui.gb(row_size) if isinstance(row_size, int) and row_size >= 0 else "?"
-        info = str(row.get("infohash") or "")
-        info_s = info[:12] if info else "?"
-        print(f"{row['repoId']}  {row['path']}  ({size_s}, {info_s})", file=out)
+        print(_match_line(row), file=out)
     return 0
+
+
+def _identifiable(path):
+    """Whether path is a file large enough to identify by sha256; says why when it is not."""
+    if not path.is_file():
+        print(f"error: {path} is not a file", file=sys.stderr)
+        return False
+    try:
+        file_size = path.stat().st_size
+    except OSError as e:
+        print(f"error: {path} is not a file ({e})", file=sys.stderr)
+        return False
+    if file_size < MIN_FILE_BYTES:
+        print(
+            f"error: {path} is under {MIN_FILE_BYTES // (1 << 20)} MiB; too small to identify by sha256",
+            file=sys.stderr,
+        )
+        return False
+    return True
+
+
+def _digest(path):
+    """The file's sha256, or None after saying why it could not be read."""
+    try:
+        return sha256_file(path)
+    except OSError as e:
+        print(f"error: {path} could not be read ({e})", file=sys.stderr)
+        return None
+
+
+def _match_line(row):
+    """One listed file as printed: repo, path, size and short infohash."""
+    row_size = row.get("length")
+    size_s = ui.gb(row_size) if isinstance(row_size, int) and row_size >= 0 else "?"
+    info = str(row.get("infohash") or "")
+    info_s = info[:12] if info else "?"
+    return f"{row['repoId']}  {row['path']}  ({size_s}, {info_s})"

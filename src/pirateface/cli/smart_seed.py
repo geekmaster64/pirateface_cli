@@ -1,7 +1,15 @@
 import argparse
 import sys
 
-from pirateface.cli.arguments import _budget_or_zero, _connections, _hashing_threads, _max_size, _swarm_rate, _work_name
+from pirateface.cli.arguments import (
+    _budget_or_zero,
+    _connections,
+    _hashing_threads,
+    _max_size,
+    _nonempty,
+    _swarm_rate,
+    _work_name,
+)
 
 _SMART_SEED_DESCRIPTION = (
     "Smart Seeding pledges a disk budget. The node downloads the individual model files the network "
@@ -43,11 +51,13 @@ def _add_smart_seed_options(fl):
     )
     fl.add_argument(
         "--dir",
+        type=_nonempty,
         metavar="PATH",
         help="the Smart Seeding directory (default: a fleet subdirectory of the CLI's cache directory)",
     )
     fl.add_argument(
         "--stats-dir",
+        type=_nonempty,
         metavar="PATH",
         help="write live Smart Seeding JSON to PATH/smart-seed-PID.json every two seconds, outside --dir",
     )

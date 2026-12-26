@@ -35,6 +35,7 @@ def register(sub):
     )
     w.add_argument(
         "--dir",
+        type=arguments._nonempty,
         metavar="PATH",
         help="with --seed: the Smart Seeding directory, the same one pf smart-seed uses "
         "(default: a fleet subdirectory of the CLI's cache directory)",

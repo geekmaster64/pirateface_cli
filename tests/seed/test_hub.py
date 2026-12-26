@@ -1,8 +1,6 @@
 """hub.model and hub.gate_problem against a local Hugging Face stub, including the large-repo split list."""
 
-import contextlib
 import http.server
-import io
 import json
 import os
 import threading
@@ -11,7 +9,7 @@ import urllib.error
 from unittest import mock
 
 from pirateface.seed import hub
-from pirateface.seed.submit.validate import check_hugging_face
+from pirateface.seed.plan import plan
 
 SHA = "678cf581bcac23b74641533f5f11b514c1e8bb4e"
 REPO = "org/model"
@@ -29,7 +27,6 @@ def _cut_siblings():
 
 
 CUT_SIBLINGS = _cut_siblings()
-LICENSES = {"licenses": [{"id": "-", "hfNames": [], "requiredFile": None}], "repoLicenses": []}
 
 
 class Stub(http.server.ThreadingHTTPServer):
@@ -96,7 +93,7 @@ class Hub(unittest.TestCase):
             headers["Link"] = f'<{self.tree_url(next_cursor)}>; rel="next"'
         return 200, headers, json.dumps(items).encode()
 
-    def test_a_cut_off_list_pages_the_tree_and_reports_a_missing_lfs_file(self):
+    def test_a_cut_off_list_pages_the_tree_and_plans_every_file(self):
         self.server.revision["siblings"] = CUT_SIBLINGS
         pages = [
             self.page(
@@ -147,14 +144,13 @@ class Hub(unittest.TestCase):
         self.assertEqual(tree_requests, [self.tree_path(), self.tree_path("p2"), self.tree_path("p3")])
         self.assertTrue(all(auth == "Bearer secret" for _path, auth in self.server.seen))
 
-        out = io.StringIO()
         self.server.tree_pages = list(pages)
-        with contextlib.redirect_stdout(out):
-            match, revision, license_id = check_hugging_face(
-                REPO, None, None, {"d000/early.safetensors": EARLY_LFS}, LICENSES, mock.Mock()
-            )
-        self.assertEqual((match, revision, license_id), ("1 of the 2", SHA, "-"))
-        self.assertIn("not in torrent  d001/late.safetensors", out.getvalue())
+        _answer, listed = next(hub.revisions(REPO, SHA))
+        _name, files = plan(REPO, SHA, listed)
+        self.assertEqual(
+            [(f["path"], f["size"]) for f in files],
+            [("README.md", 3), ("d000/early.safetensors", 10), ("d001/config.json", 2), ("d001/late.safetensors", 20)],
+        )
 
     def test_a_small_repo_reads_only_the_revision_endpoint(self):
         self.server.revision["siblings"] = [

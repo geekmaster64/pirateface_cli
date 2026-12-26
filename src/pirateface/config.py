@@ -104,7 +104,7 @@ if _ENV_RATE is not None:
 SWARM_DOWNLOAD_RATE = 0
 # Share nothing meaningful while downloading (libtorrent has no true zero: the session uploads at a byte a second).
 SWARM_NO_UPLOAD = flag("PF_NO_UPLOAD")
-# No DHT: peers come from the torrent's trackers and web seeds only.
+# Disable DHT and peer exchange (PEX); trackers and web seeds remain available.
 SWARM_NO_DHT = flag("PF_NO_DHT")
 if SWARM_NO_UPLOAD and SWARM_UPLOAD_RATE and not SWARM_UPLOAD_RATE_ERROR:
     SWARM_UPLOAD_RATE_ERROR = "PF_NO_UPLOAD can't be combined with PF_MAX_UPLOAD_RATE"

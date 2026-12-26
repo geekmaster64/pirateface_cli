@@ -5,23 +5,17 @@ import json
 from pirateface.config import API
 from pirateface.seed import package, user
 from pirateface.seed.submit.helpers import TERMS_VERSION
-from pirateface.seed.user import SeedError
 
 
-def evidence_for(repo, revision, lic, match, direct, command, answers):
-    if match:
-        return (
-            f"Source: https://huggingface.co/{repo} at revision {revision}. License per model card: {lic}. "
-            f"{match} Hugging Face LFS files at that revision are in this torrent, and their SHA-256 hashes match "
-            f"the local copy (checked by {command})."
-        )
+def evidence_for(repo, revision, lic, lfs, direct, command):
+    """lfs: how many LFS files the commit has, all of them checked."""
     if direct:
         return f"Direct listing: submitted directly to Pirate Face (not on Hugging Face). License: {lic}."
-    print("    Where did this copy come from? Links, license proof, and why it's gone from Hugging Face if it is.")
-    evidence = answers.ask("    Evidence: ", "evidence")
-    if evidence is not None and len(evidence) < 30:
-        raise SeedError("evidence needs at least 30 characters")
-    return evidence
+    return (
+        f"Source: https://huggingface.co/{repo} at revision {revision}. License per model card: {lic}. "
+        f"{lfs} of the {lfs} Hugging Face LFS files at that revision are in this torrent, "
+        f"and their SHA-256 hashes match the local copy (checked by {command})."
+    )
 
 
 def request_body(repo, revision, lic, evidence, sums, data, v1, v2, readme, web_seed):

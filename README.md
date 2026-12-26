@@ -28,6 +28,8 @@ Downloads HF models over BitTorrent from [Pirate Face](https://pirateface.co) se
 uv tool install pirateface && pf status
 ```
 
+On Windows, `libtorrent` needs the [Microsoft Visual C++ Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe).
+
 For the Hugging Face hook (transformers, diffusers, `hf download` pulling from the swarm), install into the environment where you run those tools:
 
 ```sh
@@ -163,6 +165,10 @@ Schema 1 reports `upload_Bps` and `download_Bps` in payload bytes per second, `p
 
 `phase` shows what the planner is doing. Uploads can continue while it waits. `next_plan_at` is the scheduled wake time or `null` during processing. `budget_skips`, `failures` and `stalls` count skipped files, failed fetches and timed-out fetches for the current or most recent plan. Snapshots contain infohashes, so keep them private.
 
+## Run it as a service
+
+`pf smart-seed` and `pf work` keep running until stopped. User units in [`systemd/`](systemd/) start them at login, restart them after a crash, and, with `loginctl enable-linger`, keep them running across reboots without a login session. No root needed. See [`docs/systemd.md`](docs/systemd.md).
+
 ## When a torrent is behind the listing
 
 A `.torrent` can be older than the revision Pirate Face lists. `pf download` and `pf seed` compare the two and print a `stale` line naming the listed revision and the files that differ. It is a warning only: a downloaded file that doesn't match Hugging Face's fingerprint still comes from Hugging Face.
@@ -212,7 +218,7 @@ A pointer keeps up to 4 torrents, newest first; publishing keeps what others pub
 | `PF_DEBUG` | `1` = verbose libtorrent alerts and debug output |
 | `PF_NO_UPLOAD` | `1` = cap swarm uploads at 1 byte/s, not zero; cannot be combined with `PF_MAX_UPLOAD_RATE` |
 | `PF_MAX_UPLOAD_RATE` | decimal MB/s cap on swarm uploads, e.g. `5` for 5 MB/s (same range and validation as `--max-upload-rate`; invalid values are rejected at startup) |
-| `PF_NO_DHT` | `1` = no DHT: peers come from trackers and web seeds only. The DHT announces infohashes to the public distributed hash table; LSD is also disabled |
+| `PF_NO_DHT` | `1` = disable DHT and peer exchange (PEX); trackers and web seeds remain available. The DHT announces infohashes to the public distributed hash table; LSD is also disabled |
 | `PF_HASHING_THREADS` | files hashed in parallel while building a torrent (1-256; `--hashing-threads` overrides) |
 | `PF_METADATA_TIMEOUT` | seconds to wait for a torrent's file list (default 30) |
 | `PF_STALL_TIMEOUT` | seconds of no progress before a download gives up (default 60) |

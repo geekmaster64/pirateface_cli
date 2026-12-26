@@ -53,6 +53,8 @@ def write_bytes(path, data, mode=None):
         else:
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
             with os.fdopen(fd, "wb") as f:
+                if hasattr(os, "fchmod"):
+                    os.fchmod(fd, mode)
                 f.write(data)
 
 

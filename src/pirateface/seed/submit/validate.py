@@ -1,12 +1,31 @@
 import hashlib
+import re
 import urllib.parse
+from pathlib import Path
 
-from pirateface._internal.regex import COMMIT_ANY as COMMIT
+from pirateface._internal.regex import COMMIT_ANY, REPO_STRICT
 from pirateface.client import api
 from pirateface.config import API
 from pirateface.seed import hub
-from pirateface.seed.submit.helpers import UPGRADE
+from pirateface.seed.submit.helpers import UPGRADE, leftover_files
 from pirateface.seed.user import SeedError
+
+
+def check_repo(repo, label="the repo"):
+    """label: what the message calls the value, such as the flag it came from."""
+    if not REPO_STRICT.fullmatch(repo):
+        raise SeedError(f"{label} must look like author/model")
+
+
+def check_revision(revision):
+    """No revision is fine: the caller then finds the commit itself."""
+    if revision and not COMMIT_ANY.fullmatch(revision):
+        raise SeedError("--revision must be a full 40-character commit ID")
+
+
+def check_folder(folder):
+    if not Path(folder).is_dir():
+        raise SeedError(f"{folder} is not a folder")
 
 
 def check_web_seed(url):
@@ -14,6 +33,30 @@ def check_web_seed(url):
     parts = urllib.parse.urlsplit(url)
     if parts.scheme != "https" or not parts.hostname or parts.username or parts.password:
         raise SeedError("--web-seed must be an https:// URL without a user name or password")
+
+
+def check_direct_flags(args):
+    """--name and --web-seed: only for direct listings, and well formed."""
+    if args.name and not args.direct:
+        raise SeedError(
+            "--name is only for direct listings (--direct): a Hugging Face model's torrent is named after its commit"
+        )
+    if args.name and not re.fullmatch(r"[A-Za-z0-9._-]+", args.name):
+        raise SeedError("--name may only use letters, numbers, . _ -")
+    if args.web_seed:
+        if not args.direct:
+            raise SeedError("--web-seed is only for direct listings (--direct)")
+        check_web_seed(args.web_seed)
+
+
+def check_submit_args(args):
+    """Stop on arguments of pf submit that can't be used, before any other work."""
+    if not (args.folder and args.repo):
+        raise SeedError("usage: pf submit --repo author/model [options] ./model-folder")
+    check_repo(args.repo, "--repo")
+    check_revision(args.revision)
+    check_direct_flags(args)
+    check_folder(args.folder)
 
 
 def check_client_version():
@@ -25,38 +68,20 @@ def check_client_version():
         )
 
 
-def check_hugging_face(repo, revision, license, sums, licenses, answers):
-    """Compare the hashes with Hugging Face. Returns (match, revision, Hugging Face's license id). match is
-    "n of the m" LFS files that are in the torrent and match, when at least one is and none differs, else None."""
-    # If every Hugging Face LFS hash matches, it's listed right away instead of going to review.
-    print(f"==> Checking against huggingface.co/{repo}")
-    match = None
-    try:
-        commit, card, remote, _, _ = hub.model(repo, revision)
-        lfs = {p: h for p, (h, is_lfs) in remote.items() if is_lfs}
-        bad = [p for p in lfs if p in sums and sums[p] != lfs[p]]
-        missing = [p for p in lfs if p not in sums]
-        hf_license = hub.license_id(card, licenses)
-        matched = len(lfs) - len(bad) - len(missing)
-        print(f"    revision {commit}: {matched}/{len(lfs)} LFS files match, license {hf_license}")
-        for p in bad:
-            print(f"    MISMATCH  {p}")
-        for p in missing:
-            print(f"    not in torrent  {p}")
-        match = f"{matched} of the {len(lfs)}" if matched and not bad else None
-    except Exception as e:
-        print(f"    could not read it from Hugging Face ({e}); the review team will check by hand")
-        commit, hf_license = None, "-"
-    if hf_license == "-" and license:
-        hf_license = license
-    if match:
-        revision = commit
-    elif not revision:
-        print("    Hashes don't match Hugging Face, so it goes to manual review.")
-        revision = answers.ask("    Commit ID your copy came from (40 characters): ", "revision")
-    if revision is not None and not COMMIT.fullmatch(revision):
-        raise SeedError("need the full 40-character commit ID; rerun with --revision")
-    return match, revision, hf_license
+def check_hashes(repo, commit, files, sums, src, staged):
+    """Stop when an LFS file of the torrent is not the one Hugging Face lists. plan_folder() compared the others.
+    Returns how many LFS files there are. staged: the folder that was hashed, where the files of src are linked."""
+    lfs = [f for f in files if f["sha256"]]
+    if bad := [f["path"] for f in lfs if sums[f["path"]] != f["sha256"]]:
+        if left := [p for p in bad if not (staged / p).samefile(src / p)]:
+            raise leftover_files(src, staged, [f"{p} has other contents" for p in left])
+        raise SeedError(
+            f"the SHA-256 of these files is not that of {repo} at commit {commit}, which the torrent is named after:\n    "
+            + "\n    ".join(bad[:20])
+            + "\nDownload them again, or pass --revision <commit>, the full 40-character commit ID they came from"
+        )
+    print(f"==> All {len(files)} files match huggingface.co/{repo} at commit {commit}")
+    return len(lfs)
 
 
 def choose_license(repo, hf_license, sums, licenses, answers):

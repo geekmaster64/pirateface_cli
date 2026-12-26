@@ -1,7 +1,7 @@
 import os
 import sys
 
-from pirateface.cli.arguments import _file_path, _swarm_rate
+from pirateface.cli.arguments import _file_path, _nonempty, _swarm_rate
 
 
 def _swarm_settings(config, args):
@@ -11,6 +11,7 @@ def _swarm_settings(config, args):
     config.SWARM_NO_DHT = args.no_dht or config.SWARM_NO_DHT
     if args.upload_rate is not None:
         config.SWARM_UPLOAD_RATE = args.upload_rate
+        config.SWARM_UPLOAD_RATE_ERROR = None
     if args.download_rate is not None:
         config.SWARM_DOWNLOAD_RATE = args.download_rate
 
@@ -41,9 +42,10 @@ def register(sub):
         "the DHT only.",
     )
     d.add_argument("repo_id", help="a repo id, or a magnet:? URI or bare infohash (40-hex v1, 64-hex v2)")
-    d.add_argument("--revision")
+    d.add_argument("--revision", type=_nonempty)
     d.add_argument(
         "--local-dir",
+        type=_nonempty,
         help="download destination (default: Hugging Face cache for repo IDs; "
         "current directory for magnets and infohashes)",
     )
@@ -76,10 +78,11 @@ def register(sub):
     d.add_argument(
         "--no-dht",
         action="store_true",
-        help="no DHT: peers come from the torrent's trackers and web seeds only",
+        help="disable DHT and peer exchange (PEX); trackers and web seeds remain available",
     )
     d.add_argument(
         "--save-torrent",
+        type=_nonempty,
         metavar="PATH",
         help="also write the torrent's .torrent here (metainfo only, no trackers)",
     )

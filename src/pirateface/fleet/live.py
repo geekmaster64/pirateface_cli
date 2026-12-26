@@ -38,10 +38,10 @@ class Status:
         self.row = {"torrents": []}
 
     def look(self):
-        self.row, self.pulling = self.stats.snapshot(), {}
-        self.connected = 0
+        self.row, statuses = self.stats.snapshot_with_statuses()
+        self.pulling, self.connected = {}, 0
         for torrent in self.row["torrents"]:
-            state = self.stats.statuses[torrent["infohash"]].state
+            state = statuses[torrent["infohash"]].state
             if not (torrent["upload_Bps"] or torrent["download_Bps"] or state == lt.torrent_status.downloading):
                 self.connected += torrent["peers"]
                 continue  # asking for the peers costs more than all the rest

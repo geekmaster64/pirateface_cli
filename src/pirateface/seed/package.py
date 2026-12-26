@@ -1,6 +1,7 @@
 """Model folder -> links in the seed folder; a .torrent's info, trackers and magnet."""
 
 import contextlib
+import hashlib
 import os
 import urllib.parse
 from pathlib import Path
@@ -138,33 +139,78 @@ def clear_links(dest):
             d.rmdir()
 
 
+def _paths_to(root, folders, follow):
+    """{real folder: a path to it from root} for the folders that names with follow(name, real folder) lead to."""
+    paths, queue = {root: Path()}, [root]
+    for here in queue:
+        for name, real in sorted(folders[here].items()):
+            if real not in paths and follow(name, real):
+                paths[real] = paths[here] / name
+                queue.append(real)
+    return paths
+
+
+def _refuse_double_paths(root, walked, folders, filled):
+    """Raise SeedError when two paths lead to a folder with files to pack: which one stage() lists would depend on
+    the listing order. A link back up the tree is no second path, because it passes through its own target.
+    walked: {real folder: the path it was listed under}. folders: {real folder: {name: real folder}} of the
+    folders in it. filled: the real folders that hold a file to pack, or a link stage() refuses."""
+    from pirateface.seed.user import SeedError  # user imports the torrent clients, which import this module
+
+    # A folder that cannot be read was never walked.
+    folders = {here: {n: real for n, real in inside.items() if real in walked} for here, inside in folders.items()}
+    packed = _paths_to(root, folders, lambda name, _: not is_skipped_dir(name)).keys() & filled
+    for here, inside in folders.items():
+        for name, real in inside.items():
+            first = walked[real]
+            if real == root or walked[here] / name == first:
+                continue
+            if not any(walked[folder].is_relative_to(first) for folder in packed):
+                continue
+            around = _paths_to(root, folders, lambda _, folder, real=real: folder != real)
+            if here in around:
+                one, two = sorted((first.as_posix(), (around[here] / name).as_posix()))
+                raise SeedError(
+                    f"{one} and {two} are the same folder, so the torrent would depend on which one is read first. "
+                    "Remove the link and rerun"
+                )
+
+
 def stage(src, dest):
     """Link the model files in src into dest. Returns (included paths, skipped paths)."""
     clear_links(dest)
     src_root = Path(src).resolve()
-    included, skipped, seen = [], [], set()
+    included, skipped = [], []
+    walked, folders, filled = {}, {}, set()  # as for _refuse_double_paths()
     for d, dirs, names in os.walk(src, topdown=True, followlinks=True):
         # Links are followed (the HF cache is links), but a folder reached twice, as through a link back up
         # the tree, is listed once: a loop would otherwise pack the model into the torrent many times.
         real = Path(d).resolve()
-        if real in seen:
+        if real in walked:
             dirs.clear()
             continue
-        seen.add(real)
+        walked[real] = Path(d).relative_to(src)
+        folders[real] = {}
         kept = []
         for n in dirs:
             p = Path(d, n)
             if p.is_symlink() or _is_junction(p):
                 if _allowed_link(p.resolve(), src_root):
                     kept.append(n)
+                    folders[real][n] = p.resolve()
                     continue
+                if not is_skipped_dir(n):
+                    filled.add(real)
                 dir_rel = p.relative_to(src).as_posix()
                 if is_skipped_dir(dir_rel):
                     continue  # a skipped tree: left out, not refused
                 raise LinkError(f"{p} links outside the model folder: {p.resolve()}")
             kept.append(n)
+            folders[real][n] = p.resolve()
         dirs[:] = kept
         for n in names:
+            if not is_skipped_path(n):
+                filled.add(real)
             full = Path(d, n)
             rel = full.relative_to(src).as_posix()
             if is_skipped_path(rel):
@@ -173,6 +219,7 @@ def stage(src, dest):
             if (full.is_symlink() or _is_junction(full)) and not _allowed_link(full.resolve(), src_root):
                 raise LinkError(f"{full} links outside the model folder: {full.resolve()}")
             included.append(rel)
+    _refuse_double_paths(src_root, walked, folders, filled)
     included.sort()
     problems = unportable(included)
     if problems:
@@ -182,6 +229,26 @@ def stage(src, dest):
         for rel in included:
             link(Path(src, rel).absolute(), dest / rel)
     return included, sorted(skipped)
+
+
+def differences(src, files, staged=False):
+    """Why the folder src does not hold these files of a commit (as hub.revisions() lists them), or []. The contents
+    of LFS files are left to the check after hashing. Raises LinkError for a file outside the model folder.
+    staged: src is where the files of the model folder are linked, so its links do lead outside it."""
+    problems, root = [], Path(src).resolve()
+    for f in files:
+        local = Path(src, f["path"])
+        if not local.is_file():
+            problems.append(f"{f['path']} is missing")
+            continue
+        if not staged and not _allowed_link(local.resolve(), root):
+            raise LinkError(f"{local} links outside the model folder: {local.resolve()}")
+        size = local.stat().st_size
+        if f["size"] not in (size, None):
+            problems.append(f"{f['path']} is {size} bytes, not {f['size']}")
+        elif f["blobId"] and hashlib.sha1(b"blob %d\0" % size + local.read_bytes()).hexdigest() != f["blobId"]:
+            problems.append(f"{f['path']} has other contents")
+    return problems
 
 
 def link_existing(src, dest, paths):

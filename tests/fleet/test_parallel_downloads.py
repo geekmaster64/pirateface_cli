@@ -20,6 +20,16 @@ def _files(n):
     return {f"weights-{n}.bin": bytes([n]) * 40_000, "config.json": b"{}"}
 
 
+def received(site, path):
+    """The bytes of a downloaded file that have arrived: its 16 kB blocks equal to the site's. The blocks it takes on
+    disk do not tell: APFS on an encrypted volume (FileVault) takes the full length of a file of up to 16 MiB once a
+    write to it reaches the disk."""
+    got, whole = path.read_bytes(), (site.root / "web" / path.parent.name / path.name).read_bytes()
+    return sum(
+        len(got[at : at + 16384]) for at in range(0, len(got), 16384) if got[at : at + 16384] == whole[at : at + 16384]
+    )
+
+
 class Case(unittest.TestCase):
     def start(self, site, *options, **setup):
         pf = site.pf_seed(*options, **setup)
@@ -42,6 +52,9 @@ class Case(unittest.TestCase):
 
     def size(self, site, name):
         return sum(allocated_bytes(path) for path in site.fleet.rglob(name))
+
+    def received(self, site, name):
+        return sum(received(site, path) for path in site.fleet.rglob(name))
 
     def until(self, condition, what):
         deadline = time.monotonic() + 30
@@ -165,7 +178,7 @@ def full_once(self):
     save(self)
 store.Store.save = full_once"""
         self.start(site, setup=setup)
-        self.until(lambda: self.size(site, "big.bin") > 100_000, "half of the big model")
+        self.until(lambda: self.received(site, "big.bin") > 100_000, "half of the big model")
         site.release()
         self.until(lambda: "No space left on device; what is held stays seeded" in self.shown(), "the failed save")
         site.asked.clear()
@@ -173,7 +186,7 @@ store.Store.save = full_once"""
         site.released.set()  # the connection ends here; a download still going on asks again after 2 s
         time.sleep(4)
         self.assertEqual(site.asked, [])
-        self.assertLess(self.size(site, "big.bin"), 400_000)
+        self.assertLess(self.received(site, "big.bin"), 400_000)
         self.until(lambda: site.held() == set(models), "both models after the next try")
 
     def cut_short(self, how):
@@ -186,7 +199,7 @@ store.Store.save = full_once"""
         stop = self.start(site, "--budget", str(budget))
         folders = [site.fleet / model["infohash"] for model in plan[:4]]
         self.until(
-            lambda: all(any(allocated_bytes(p) > 100_000 for p in f.rglob("big.bin")) for f in folders), "four halves"
+            lambda: all(any(received(site, p) > 100_000 for p in f.rglob("big.bin")) for f in folders), "four halves"
         )
         stop(how)
         site.models, site.cut, site.sent = [plan[4], *plan[:4]], None, 0
@@ -218,7 +231,7 @@ store.Store.save = full_once"""
             return sorted(found) == sorted(model["a.bin"] for model in files.values())
 
         def halves():
-            return sum(allocated_bytes(path) > 100_000 for path in site.fleet.rglob("b.bin"))
+            return sum(received(site, path) > 100_000 for path in site.fleet.rglob("b.bin"))
 
         self.until(lambda: whole() and halves() == 4, "four whole files and four halves")
         stop(None)

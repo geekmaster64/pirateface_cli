@@ -108,8 +108,7 @@ class OversizeBeforeHashTests(unittest.TestCase):
         # .torrent limit while crossing the submission limit.
         count = 13_500
         files = [{"path": f"{i:06d}_" + ("😀" * 20), "size": 0} for i in range(count)]
-        sorted_files = checkpoint.sorted_files(files)
-        self.assertLess(hybrid.encoded_size("org--Wide@aaaaaaaaaaaa", sorted_files, TRACKERS), MAX_UPLOAD_BYTES)
+        self.assertLess(hybrid.encoded_size("org--Wide@aaaaaaaaaaaa", files, TRACKERS), MAX_UPLOAD_BYTES)
         self.assertLessEqual(len(files), MAX_SUBMIT_FILES)
         with patch("pirateface.work.build.source.open_file") as open_file, self.assertRaises(WorkError) as error:
             build.build(_job(files), "key", TRACKERS, lease=self._lease())

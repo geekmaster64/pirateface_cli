@@ -14,6 +14,22 @@ def _cache_root():
     return Path(raw) if raw else DEFAULT_CACHE
 
 
+def _is_linked(path):
+    return path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction())
+
+
+def _is_real_dir(path):
+    return not _is_linked(path) and path.is_dir()
+
+
+def _file_snapshot(st, *, include_ctime=True):
+    """Regular-file identity tuple from an lstat result, or None for non-regular files."""
+    if st.st_mode & 0o170000 != 0o100000:
+        return None
+    base = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+    return (*base, st.st_ctime_ns) if include_ctime else base
+
+
 def _is_regular_file(path):
     try:
         return path.lstat().st_mode & 0o170000 == 0o100000
@@ -24,68 +40,78 @@ def _is_regular_file(path):
 def _stat_entry(blob, errors, where, kind, repo_name):
     """(path, size, dev, ino, kind, repo_name, nlink) for blob, or None if it cannot be stat'd."""
     try:
-        st = blob.stat()
+        st = blob.lstat()
     except OSError as e:
         errors.append(f"{where}: {e}")
+        return None
+    if st.st_mode & 0o170000 != 0o100000:
         return None
     return (blob, st.st_size, st.st_dev, st.st_ino, kind, repo_name, st.st_nlink)
 
 
+def _can_enter(path, errors, where):
+    """Whether path is a real directory; a symlinked one is reported in errors and never followed."""
+    if _is_linked(path):
+        errors.append(f"{where}: skipped symlinked directory")
+        return False
+    return _is_real_dir(path)
+
+
+def _sorted_children(path, errors, where):
+    """path's entries in name order, or none (reported in errors) if it cannot be listed."""
+    try:
+        return sorted(path.iterdir())
+    except OSError as e:
+        errors.append(f"{where}: {e}")
+        return []
+
+
+def _shared_entries(store, errors):
+    """Entries of the cache-wide shared store (blobs/<2-char>/<hash>)."""
+    if not _can_enter(store, errors, "shared store"):
+        return []
+    entries = []
+    for sidedir in _sorted_children(store, errors, "shared store"):
+        where = f"shared store/{sidedir.name}"
+        if not _can_enter(sidedir, errors, where):
+            continue
+        for blob in _sorted_children(sidedir, errors, where):
+            if not DIGEST.fullmatch(blob.name) or not _is_regular_file(blob):
+                continue
+            entry = _stat_entry(blob, errors, f"{where}/{blob.name}", "shared", None)
+            if entry:
+                entries.append(entry)
+    return entries
+
+
+def _repo_entries(repo, errors):
+    """Entries of one repo's own blobs/ directory."""
+    blobs = repo / "blobs"
+    if not _can_enter(repo, errors, repo.name) or not _can_enter(blobs, errors, f"{repo.name}/blobs"):
+        return []
+    entries = []
+    for blob in _sorted_children(blobs, errors, f"{repo.name}/blobs"):
+        # Symlinks (new-layout shared-store links) and anything with a
+        # sidecar suffix (.incomplete/.metadata/.lock/.refs/.tmp) are not
+        # cache blobs and are never touched.
+        if blob.is_symlink() or "." in blob.name or not _is_regular_file(blob):
+            continue
+        entry = _stat_entry(blob, errors, repo.name, "per_repo", repo.name)
+        if entry:
+            entries.append(entry)
+    return entries
+
+
 def _collect_blobs(root, errors):
-    """Collect (path, size, dev, ino, kind, repo_name) for every real blob.
+    """Collect (path, size, dev, ino, kind, repo_name, nlink) for every real blob.
 
     Sidecars (.lock/.refs/.tmp), symlinks and non-regular files are ignored, as
     are names that do not look like a hash (shared store only).
     """
-    entries = []
-    store = root / "blobs"
-    if store.is_dir():
-        try:
-            sidedirs = sorted(store.iterdir())
-        except OSError as e:
-            errors.append(f"shared store: {e}")
-            sidedirs = []
-        for sidedir in sidedirs:
-            if not sidedir.is_dir():
-                continue
-            try:
-                side_entries = sorted(sidedir.iterdir())
-            except OSError as e:
-                errors.append(f"shared store/{sidedir.name}: {e}")
-                continue
-            for blob in side_entries:
-                if not DIGEST.fullmatch(blob.name) or not _is_regular_file(blob):
-                    continue
-                entry = _stat_entry(blob, errors, f"shared store/{sidedir.name}/{blob.name}", "shared", None)
-                if entry:
-                    entries.append(entry)
-    try:
-        repos = sorted(root.iterdir())
-    except OSError as e:
-        errors.append(f"cache root: {e}")
-        repos = []
-    for repo in repos:
-        if not repo.is_dir() or repo.name in ("blobs", ".locks"):
-            continue
-        blobs = repo / "blobs"
-        if not blobs.is_dir():
-            continue
-        try:
-            repo_entries = sorted(blobs.iterdir())
-        except OSError as e:
-            errors.append(f"{repo.name}/blobs: {e}")
-            continue
-        for blob in repo_entries:
-            # Symlinks (new-layout shared-store links) and anything with a
-            # sidecar suffix (.incomplete/.metadata/.lock/.refs/.tmp) are not
-            # cache blobs and are never touched.
-            if blob.is_symlink() or "." in blob.name:
-                continue
-            if not _is_regular_file(blob):
-                continue
-            entry = _stat_entry(blob, errors, repo.name, "per_repo", repo.name)
-            if entry:
-                entries.append(entry)
+    entries = _shared_entries(root / "blobs", errors)
+    for repo in _sorted_children(root, errors, "cache root"):
+        if repo.name not in ("blobs", ".locks"):
+            entries += _repo_entries(repo, errors)
     return entries
 
 

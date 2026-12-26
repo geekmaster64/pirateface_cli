@@ -6,6 +6,13 @@ import re
 _WORK_NAME = re.compile(r"[A-Za-z0-9._-]{1,24}")
 
 
+def _nonempty(value):
+    """Distinguish an empty shell expansion from an omitted target or the current directory."""
+    if not value:
+        raise argparse.ArgumentTypeError("the target must not be empty")
+    return value
+
+
 def _work_name(value):
     if not _WORK_NAME.fullmatch(value):
         raise argparse.ArgumentTypeError("use 1 to 24 letters, digits, dots, underscores or hyphens")

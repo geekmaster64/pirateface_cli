@@ -171,6 +171,16 @@ class Loop(unittest.TestCase):
                     self.args.hashing_threads = threads
                     self.assertEqual(self.resume({**rule, **built}, names), resumes)
 
+    def test_a_job_with_nothing_to_pack_is_given_back_and_the_worker_goes_on(self):
+        for path in (".gitattributes", "aux.gguf"):  # left out of every torrent; a name Windows can't store
+            with self.subTest(path=path), contextlib.redirect_stderr(io.StringIO()) as err:
+                files = [{"path": path, "size": 1}]
+                job = {"leaseId": OTHER, "repoId": "a/b", "revision": "c" * 40, "files": files}
+                script = Script((200, job), (200, {"released": True}), (204, None))
+                self.drive(script, [runner.WORK_BACKOFF_MIN, self.args.idle])
+                self.assertEqual(script.calls[1][1]["release"], True)
+                self.assertIn("Taking the next job", err.getvalue())
+
     def test_a_failed_poll_doubles_the_pause_and_a_site_answer_resets_it(self):
         """30, then 60, then the answer to an empty queue resets it so the next failure starts at 30 again."""
         empty = (204, None)

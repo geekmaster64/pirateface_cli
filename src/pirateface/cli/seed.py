@@ -1,7 +1,7 @@
 import argparse
 import sys
 
-from pirateface.cli.arguments import _dual_seed_limit, _hashing_threads, _max_ram_gb
+from pirateface.cli.arguments import _dual_seed_limit, _hashing_threads, _max_ram_gb, _nonempty
 from pirateface.cli.smart_seed import _add_smart_seed_options
 
 
@@ -23,14 +23,19 @@ def register(sub):
         "writes any missing pieces.",
     )
     model = s.add_argument_group("model")
-    model.add_argument("repo_id", nargs="?", help="Hugging Face id, author/model, or a magnet:? URI or infohash")
+    model.add_argument(
+        "repo_id", nargs="?", type=_nonempty, help="Hugging Face id, author/model, or a magnet:? URI or infohash"
+    )
     model.add_argument(
         "folder",
         nargs="?",
+        type=_nonempty,
         help="the model's files (default: the Hugging Face cache, downloading if needed); for a magnet or infohash, "
         "the folder that holds the torrent's top folder",
     )
-    model.add_argument("--revision", help="commit the files came from (default: Hugging Face's, when the hashes match)")
+    model.add_argument(
+        "--revision", type=_nonempty, help="commit the files came from (default: looked up on Hugging Face)"
+    )
     model.add_argument(
         "--include-key-files",
         action="store_true",
@@ -59,6 +64,7 @@ def register(sub):
     )
     model.add_argument(
         "--comfyui",
+        type=_nonempty,
         metavar="DIR",
         help="also hash weight files under a ComfyUI models folder and match them by content hash "
         "(implies --from-cache)",

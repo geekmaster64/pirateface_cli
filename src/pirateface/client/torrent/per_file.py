@@ -7,7 +7,7 @@ import libtorrent as lt
 from pirateface import ui
 from pirateface.client import alerts, api
 from pirateface.client.files import real_files
-from pirateface.client.torrent.session import _get_session
+from pirateface.client.torrent.session import _get_session, apply_torrent_flags
 from pirateface.config import MIN_FILE_BYTES
 
 
@@ -74,7 +74,7 @@ def fetch(model_ti, i, save_path, label, stall_timeout):
         atp.save_path = str(save_path)
         atp.renamed_files = {j: fs.file_path(i)}  # where the model torrent would have written it
         atp.flags |= lt.torrent_flags.duplicate_is_error  # a parallel fetch of the same file takes the model's swarm
-        h = _get_session().add_torrent(atp)
+        h = _get_session().add_torrent(apply_torrent_flags(atp))
         _wait(h, j, size, label, stall_timeout)
         alerts.flush_to_disk(h)
         return True

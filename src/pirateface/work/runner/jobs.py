@@ -11,6 +11,7 @@ from pirateface._internal.skip import SKIP, is_skipped_path, kept_files
 from pirateface.client import api
 from pirateface.config import API, TORRENT_OVERSIZE_MESSAGE, flag
 from pirateface.seed import hybrid, proofs, user
+from pirateface.seed.plan import plan
 from pirateface.work import build, checkpoint, control, hf_file, site, source, state
 from pirateface.work.errors import LeaseHeld, LeaseLost, Oversize, WorkError, WorkUnreachable
 from pirateface.work.renewal import Lease
@@ -83,7 +84,10 @@ def _reconcile(job, name, infohash, keep=None):
 
 def _prepare_job(run, job, max_bytes):
     run.lane.publish("verifying", job["repoId"])
-    files = kept_files(job["files"])
+    try:
+        _, files = plan(job["repoId"], job["revision"], job["files"])
+    except user.SeedError as e:
+        raise WorkError(str(e)) from e  # this job only: the worker goes on with the next one
     skipped = len(job["files"]) - len(files)
     job = {**job, "files": files}
     total = _job_size(job, max_bytes)
@@ -223,10 +227,8 @@ def _process_job(
     same_rule=True,
 ):
     run = _JobRun(key, trackers, name, max_download_rate, connections, threads, post, keep, control.current.get())
-    job, total = _prepare_job(run, job, max_bytes)
     try:
-        if not job["files"]:
-            raise WorkError(f"{job['repoId']}: every leased file is excluded from the torrent; nothing to build")
+        job, total = _prepare_job(run, job, max_bytes)
         if fresh:
             state.save(job, run.name)
         names = _ensure_public_repo(run, job)
@@ -241,7 +243,7 @@ def _process_job(
         run.lane.publish("hashing", job["repoId"])
         saved = checkpoint.load_progress(job, plen, not flag("PF_NO_BLOCK_PROOFS"), run.name)
         infohash, status, answer = _build_and_submit(run, job, total, saved)
-    except WorkUnreachable:
+    except (WorkUnreachable, Oversize):
         raise
     except (WorkError, user.SeedError) as e:
         if isinstance(e, LeaseLost) and submission:

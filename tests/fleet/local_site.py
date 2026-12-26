@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.parse
 import warnings
 from pathlib import Path
@@ -96,7 +97,7 @@ class LocalSite:
                 for at in range(0, len(body[:cut]), 4096):
                     self.wfile.write(body[:cut][at : at + 4096])
                     if pause:
-                        pause(4096)
+                        pause(at + 4096)
 
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -140,7 +141,15 @@ class LocalSite:
                 body = data[int(first) : int(last) + 1]
                 cut = site.cut if self.path.endswith(site.cut_path) else None
                 site.sent += len(body[:cut])
-                pause = (lambda sent: site.slow[repo_id].wait(sent / rate)) if rate else None
+                pause = None
+                if rate:
+                    # Paced against the clock, not by one sleep per 4 kB: a sleep can run long (we measured over
+                    # twice as long on a Mac), and the time lost is made up afterwards instead of lowering the rate.
+                    begun = time.monotonic()
+
+                    def pause(sent):
+                        site.slow[repo_id].wait(max(0.0, begun + sent / rate - time.monotonic()))
+
                 self.answer(206, body, cut, pause, Content_Range=f"bytes {first}-{last}/{len(data)}")
                 if cut is not None:
                     site.released.wait()

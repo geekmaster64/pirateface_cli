@@ -26,6 +26,7 @@ from pirateface.client.api import endpoints as api_endpoints
 from pirateface.client.api import transport as api_transport
 from pirateface.seed import clients, dual_seed, hybrid, package, user
 from pirateface.seed.clients.common import AlreadyPresent, RecheckStatus
+from pirateface.seed.dual_seed import batch, one, ram, targets, v11
 from pirateface.seed.user import SeedError
 
 TRACKERS = ["udp://tracker.pirateface.co:6969/announce"]
@@ -205,7 +206,7 @@ class DualSeedTests(unittest.TestCase):
                 mock.patch.object(api, "download", return_value=v11_raw),
                 mock.patch.object(api, "trackers", return_value=TRACKERS),
                 mock.patch.object(hybrid, "build_from", side_effect=AssertionError("must not rehash")),
-                mock.patch.object(dual_seed, "read_key", return_value=None),
+                mock.patch.object(batch, "read_key", return_value=None),
             ):
                 out, blocks = _run_captured(dry_run=True)
 
@@ -219,7 +220,7 @@ class DualSeedTests(unittest.TestCase):
         client = _FakeClient([])
         with (
             mock.patch.object(clients, "v2_client_or_fail", return_value=client),
-            mock.patch.object(dual_seed, "read_key", return_value=None),
+            mock.patch.object(batch, "read_key", return_value=None),
             mock.patch.object(user, "load_key", side_effect=AssertionError("dry-run must not call load_key")),
             self.assertRaisesRegex(SeedError, "PIRATEFACE_KEY"),
         ):
@@ -448,7 +449,7 @@ class DualSeedTests(unittest.TestCase):
             client_empty = _FakeClient([row_empty])
             with (
                 mock.patch.object(clients, "v2_client_or_fail", return_value=client_empty),
-                mock.patch.object(dual_seed, "read_key", return_value=None),
+                mock.patch.object(batch, "read_key", return_value=None),
                 mock.patch.object(
                     api,
                     "torrent_status",
@@ -474,7 +475,7 @@ class DualSeedTests(unittest.TestCase):
             client_single = _FakeClient([row_ok])
             with (
                 mock.patch.object(clients, "v2_client_or_fail", return_value=client_single),
-                mock.patch.object(dual_seed, "read_key", return_value=None),
+                mock.patch.object(batch, "read_key", return_value=None),
                 mock.patch.object(
                     api,
                     "torrent_status",
@@ -588,7 +589,7 @@ class DualSeedTests(unittest.TestCase):
 
             with (
                 mock.patch.object(clients, "v2_client_or_fail", return_value=client),
-                mock.patch.object(dual_seed, "read_key", return_value=None),
+                mock.patch.object(batch, "read_key", return_value=None),
                 mock.patch.object(
                     api,
                     "torrent_status",
@@ -681,7 +682,7 @@ class DualSeedTests(unittest.TestCase):
             client_sup = _FakeClient([row_sup])
             with (
                 mock.patch.object(clients, "v2_client_or_fail", return_value=client_sup),
-                mock.patch.object(dual_seed, "read_key", return_value=None),
+                mock.patch.object(batch, "read_key", return_value=None),
                 mock.patch.object(api, "torrent_status", return_value=superseded_status),
                 mock.patch.object(api, "download", return_value=v11_raw),
                 mock.patch.object(api, "trackers", return_value=TRACKERS),
@@ -812,7 +813,10 @@ class DualSeedTests(unittest.TestCase):
                     mock.patch.object(key_store, "KEY_FILE", Path(tmp) / "no-such-key"),
                     mock.patch.object(api_transport, "API", site_url),
                     mock.patch.object(api_endpoints, "API", site_url),
-                    mock.patch.object(dual_seed, "API", site_url),
+                    mock.patch.object(batch, "API", site_url),
+                    mock.patch.object(one, "API", site_url),
+                    mock.patch.object(targets, "API", site_url),
+                    mock.patch.object(v11, "API", site_url),
                     mock.patch.object(clients, "v2_client_or_fail", return_value=client),
                     mock.patch.object(user, "load_key", return_value="pfct_gated_key"),
                 ):
@@ -948,7 +952,7 @@ class DualSeedTests(unittest.TestCase):
                 mock.patch.object(api, "torrent_status", side_effect=lambda h, timeout=15: statuses.get(h)),
                 mock.patch.object(api, "download", side_effect=lambda p, key=None: downloads.get(p)),
                 mock.patch.object(api, "trackers", return_value=TRACKERS),
-                mock.patch.object(dual_seed, "available_ram_bytes", return_value=16 * dual_seed._GIB),
+                mock.patch.object(ram, "available_ram_bytes", return_value=16 * ram._GIB),
             ):
                 out, blocks = _run_captured(mine=True, dry_run=False)
             self.assertEqual([v1 for _, _, v1 in client_mine.added], expected_order)
@@ -971,7 +975,7 @@ class DualSeedTests(unittest.TestCase):
                 mock.patch.object(api, "torrent_status", side_effect=lambda h, timeout=15: scan_statuses.get(h)),
                 mock.patch.object(api, "download", side_effect=lambda p, key=None: scan_downloads.get(p)),
                 mock.patch.object(api, "trackers", return_value=TRACKERS),
-                mock.patch.object(dual_seed, "available_ram_bytes", return_value=16 * dual_seed._GIB),
+                mock.patch.object(ram, "available_ram_bytes", return_value=16 * ram._GIB),
             ):
                 _out, _blocks = _run_captured(mine=False, dry_run=False)
             self.assertEqual(
@@ -998,7 +1002,7 @@ class DualSeedTests(unittest.TestCase):
                 mock.patch.object(api, "torrent_status", side_effect=lambda h, timeout=15: statuses.get(h)),
                 mock.patch.object(api, "download", side_effect=lambda p, key=None: downloads.get(p)),
                 mock.patch.object(api, "trackers", return_value=TRACKERS),
-                mock.patch.object(dual_seed, "available_ram_bytes", return_value=16 * dual_seed._GIB),
+                mock.patch.object(ram, "available_ram_bytes", return_value=16 * ram._GIB),
             ]
             with contextlib.ExitStack() as stack:
                 for p in patches:
@@ -1043,7 +1047,7 @@ class DualSeedTests(unittest.TestCase):
             mine_rows = [{"repo": f["repo"], "infohash": f["old_v1"]} for f in fixtures]
             client = _FakeClient([f["row"] for f in fixtures])
 
-            budget_12kib_gb = (12 * 1024) / dual_seed._GIB
+            budget_12kib_gb = (12 * 1024) / ram._GIB
             with (
                 mock.patch.object(clients, "v2_client_or_fail", return_value=client),
                 mock.patch.object(user, "load_key", return_value="pfct_test"),
@@ -1051,7 +1055,7 @@ class DualSeedTests(unittest.TestCase):
                 mock.patch.object(api, "torrent_status", side_effect=lambda h, timeout=15: statuses.get(h)),
                 mock.patch.object(api, "download", side_effect=lambda p, key=None: downloads.get(p)),
                 mock.patch.object(api, "trackers", return_value=TRACKERS),
-                mock.patch.object(dual_seed, "available_ram_bytes", return_value=16 * dual_seed._GIB),
+                mock.patch.object(ram, "available_ram_bytes", return_value=16 * ram._GIB),
             ):
                 # 12 KiB budget fits Small (4 KiB) + Mid (8 KiB) and pauses before Big (16 KiB).
                 out, blocks = _run_captured(mine=True, dry_run=False, max_ram_gb=budget_12kib_gb)
@@ -1078,14 +1082,14 @@ class DualSeedTests(unittest.TestCase):
                 f"/api/torrents/{t1['v11_v1']}.torrent": t1["v11_raw"],
                 f"/api/torrents/{t2['v11_v1']}.torrent": t2["v11_raw"],
             }
-            budget_2kib_gb = (2 * 1024) / dual_seed._GIB
+            budget_2kib_gb = (2 * 1024) / ram._GIB
             with (
                 mock.patch.object(clients, "v2_client_or_fail", return_value=client2),
                 mock.patch.object(user, "load_key", return_value="pfct_test"),
                 mock.patch.object(api, "torrent_status", side_effect=lambda h, timeout=15: statuses2.get(h)),
                 mock.patch.object(api, "download", side_effect=lambda p, key=None: downloads2.get(p)),
                 mock.patch.object(api, "trackers", return_value=TRACKERS),
-                mock.patch.object(dual_seed, "available_ram_bytes", return_value=16 * dual_seed._GIB),
+                mock.patch.object(ram, "available_ram_bytes", return_value=16 * ram._GIB),
             ):
                 out_over, blocks_over = _run_captured(mine=False, dry_run=False, max_ram_gb=budget_2kib_gb)
             self.assertEqual([v1 for _, _, v1 in client2.added], [t1["v11_v1"]])
@@ -1112,7 +1116,7 @@ class DualSeedTests(unittest.TestCase):
                 mock.patch.object(api, "torrent_status", side_effect=lambda h, timeout=15: statuses.get(h)),
                 mock.patch.object(api, "download", side_effect=lambda p, key=None: downloads.get(p)),
                 mock.patch.object(api, "trackers", return_value=TRACKERS),
-                mock.patch.object(dual_seed, "available_ram_bytes", return_value=int(1.5 * dual_seed._GIB)),
+                mock.patch.object(ram, "available_ram_bytes", return_value=int(1.5 * ram._GIB)),
             ):
                 out_low, blocks_low = _run_captured(mine=False, dry_run=False)
             self.assertEqual(client_low.added, [])
@@ -1122,14 +1126,14 @@ class DualSeedTests(unittest.TestCase):
 
             # 2) Live RAM drops below safety floor between torrent #1 and torrent #2.
             client_drop = _FakeClient([t1["row"], t2["row"]])
-            ram_readings = iter([8 * dual_seed._GIB, 8 * dual_seed._GIB, int(1.5 * dual_seed._GIB)])
+            ram_readings = iter([8 * ram._GIB, 8 * ram._GIB, int(1.5 * ram._GIB)])
             with (
                 mock.patch.object(clients, "v2_client_or_fail", return_value=client_drop),
                 mock.patch.object(user, "load_key", return_value="pfct_test"),
                 mock.patch.object(api, "torrent_status", side_effect=lambda h, timeout=15: statuses.get(h)),
                 mock.patch.object(api, "download", side_effect=lambda p, key=None: downloads.get(p)),
                 mock.patch.object(api, "trackers", return_value=TRACKERS),
-                mock.patch.object(dual_seed, "available_ram_bytes", side_effect=lambda: next(ram_readings)),
+                mock.patch.object(ram, "available_ram_bytes", side_effect=lambda: next(ram_readings)),
             ):
                 out_drop, blocks_drop = _run_captured(mine=False, dry_run=False)
             self.assertEqual([v1 for _, _, v1 in client_drop.added], [t1["v11_v1"]])
@@ -1137,16 +1141,16 @@ class DualSeedTests(unittest.TestCase):
             self.assertIn("dropped below the 2.00 GiB safety floor", out_drop)
 
             # 3) Fallback 4 GiB budget when available_ram_bytes() returns None.
-            with mock.patch.object(dual_seed, "available_ram_bytes", return_value=None):
-                budget, floor, avail, source = dual_seed._ram_plan(None)
-            self.assertEqual((budget, floor, avail, source), (4 * dual_seed._GIB, 2 * dual_seed._GIB, None, "fallback"))
+            with mock.patch.object(ram, "available_ram_bytes", return_value=None):
+                budget, floor, avail, source = ram._ram_plan(None)
+            self.assertEqual((budget, floor, avail, source), (4 * ram._GIB, 2 * ram._GIB, None, "fallback"))
 
             # Auto budget math checks (50% of MemAvailable, respecting headroom and floor/cap).
             for avail_gb, expected_gb in ((3, 1), (8, 4), (16, 8), (64, 16)):
-                with mock.patch.object(dual_seed, "available_ram_bytes", return_value=avail_gb * dual_seed._GIB):
-                    budget, _floor, _avail, source = dual_seed._ram_plan(None)
+                with mock.patch.object(ram, "available_ram_bytes", return_value=avail_gb * ram._GIB):
+                    budget, _floor, _avail, source = ram._ram_plan(None)
                 self.assertEqual(source, "auto")
-                self.assertEqual(budget, expected_gb * dual_seed._GIB)
+                self.assertEqual(budget, expected_gb * ram._GIB)
 
     def test_dry_run_reflects_smallest_first_ram_impact_and_batch_pause(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1160,15 +1164,15 @@ class DualSeedTests(unittest.TestCase):
             mine_rows = [{"repo": f["repo"], "infohash": f["old_v1"]} for f in fixtures]
             client = _FakeClient([f["row"] for f in fixtures])
 
-            budget_12kib_gb = (12 * 1024) / dual_seed._GIB
+            budget_12kib_gb = (12 * 1024) / ram._GIB
             with (
                 mock.patch.object(clients, "v2_client_or_fail", return_value=client),
-                mock.patch.object(dual_seed, "read_key", return_value="pfct_test"),
+                mock.patch.object(batch, "read_key", return_value="pfct_test"),
                 mock.patch.object(api, "my_torrents", return_value=mine_rows),
                 mock.patch.object(api, "torrent_status", side_effect=lambda h, timeout=15: statuses.get(h)),
                 mock.patch.object(api, "download", side_effect=lambda p, key=None: downloads.get(p)),
                 mock.patch.object(api, "trackers", return_value=TRACKERS),
-                mock.patch.object(dual_seed, "available_ram_bytes", return_value=16 * dual_seed._GIB),
+                mock.patch.object(ram, "available_ram_bytes", return_value=16 * ram._GIB),
             ):
                 # RAM-budget dry-run preview: plans Small then Mid, stops before Big without touching disk/client.
                 out_ram, blocks_ram = _run_captured(mine=True, dry_run=True, max_ram_gb=budget_12kib_gb)
@@ -1195,9 +1199,9 @@ class DualSeedTests(unittest.TestCase):
 
     def test_cross_platform_ram_detection_helpers(self):
         # 1) RAM estimation math (~4 MiB per GiB of payload).
-        self.assertEqual(dual_seed.estimate_ram_bytes(0), 0)
-        self.assertEqual(dual_seed.estimate_ram_bytes(1 * dual_seed._GIB), 4 * dual_seed._MIB)
-        self.assertEqual(dual_seed.estimate_ram_bytes(60 * dual_seed._GIB), 240 * dual_seed._MIB)
+        self.assertEqual(ram.estimate_ram_bytes(0), 0)
+        self.assertEqual(ram.estimate_ram_bytes(1 * ram._GIB), 4 * ram._MIB)
+        self.assertEqual(ram.estimate_ram_bytes(60 * ram._GIB), 240 * ram._MIB)
 
         # 2) Linux /proc/meminfo parsing (MemAvailable and MemFree+Buffers+Cached fallback).
         with tempfile.TemporaryDirectory() as tmp:
@@ -1205,11 +1209,11 @@ class DualSeedTests(unittest.TestCase):
             meminfo.write_text(
                 "MemTotal:       32000000 kB\nMemFree:         1000000 kB\nMemAvailable:   16000000 kB\n"
             )
-            self.assertEqual(dual_seed._linux_available_ram_bytes(meminfo), 16_000_000 * 1024)
+            self.assertEqual(ram._linux_available_ram_bytes(meminfo), 16_000_000 * 1024)
 
             meminfo_old = Path(tmp) / "meminfo_old"
             meminfo_old.write_text("MemFree:  1000 kB\nBuffers:  500 kB\nCached:  2500 kB\n")
-            self.assertEqual(dual_seed._linux_available_ram_bytes(meminfo_old), 4000 * 1024)
+            self.assertEqual(ram._linux_available_ram_bytes(meminfo_old), 4000 * 1024)
 
         # 3) macOS vm_stat output parsing and sysctl hw.pagesize fallback.
         vm_stat_sample = (
@@ -1219,7 +1223,7 @@ class DualSeedTests(unittest.TestCase):
             "Pages inactive:                           150000.\n"
             "Pages speculative:                         50000.\n"
         )
-        self.assertEqual(dual_seed._parse_macos_vm_stat(vm_stat_sample), 300_000 * 16384)
+        self.assertEqual(ram._parse_macos_vm_stat(vm_stat_sample), 300_000 * 16384)
         vm_stat_no_header = "Pages free: 100.\nPages inactive: 200.\n"
         with mock.patch.object(
             subprocess,
@@ -1229,7 +1233,7 @@ class DualSeedTests(unittest.TestCase):
                 subprocess.CompletedProcess(["sysctl", "-n", "hw.pagesize"], 0, stdout="4096\n", stderr=""),
             ],
         ):
-            self.assertEqual(dual_seed._macos_available_ram_bytes(), 300 * 4096)
+            self.assertEqual(ram._macos_available_ram_bytes(), 300 * 4096)
 
         # 4) Windows GlobalMemoryStatusEx via mocked ctypes.windll.kernel32.
         seen_lengths = []
@@ -1237,22 +1241,22 @@ class DualSeedTests(unittest.TestCase):
         def fake_global_mem(ptr):
             struct_obj = ptr._obj
             seen_lengths.append(struct_obj.dwLength)
-            struct_obj.ullAvailPhys = 12 * dual_seed._GIB
+            struct_obj.ullAvailPhys = 12 * ram._GIB
             return 1
 
         fake_windll = types.SimpleNamespace(kernel32=types.SimpleNamespace(GlobalMemoryStatusEx=fake_global_mem))
         with mock.patch.object(ctypes, "windll", fake_windll, create=True):
-            self.assertEqual(dual_seed._windows_available_ram_bytes(), 12 * dual_seed._GIB)
+            self.assertEqual(ram._windows_available_ram_bytes(), 12 * ram._GIB)
         self.assertEqual(seen_lengths, [64])
 
         # 5) Clean None fallback on probe error or unknown platform.
         with mock.patch.object(sys, "platform", "freebsd14"):
-            self.assertIsNone(dual_seed.available_ram_bytes())
+            self.assertIsNone(ram.available_ram_bytes())
         with (
             mock.patch.object(sys, "platform", "linux"),
-            mock.patch.object(dual_seed, "_linux_available_ram_bytes", side_effect=OSError("no proc")),
+            mock.patch.object(ram, "_linux_available_ram_bytes", side_effect=OSError("no proc")),
         ):
-            self.assertIsNone(dual_seed.available_ram_bytes())
+            self.assertIsNone(ram.available_ram_bytes())
 
 
 if __name__ == "__main__":

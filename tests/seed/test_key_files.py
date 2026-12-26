@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from pirateface.cli import main
-from pirateface.seed import command, hybrid
+from pirateface.seed import command, hybrid, package
 from pirateface.seed.submit import command as submit_command
 from pirateface.seed.submit.helpers import build_torrent
 from pirateface.seed.user import SeedError
@@ -60,10 +60,14 @@ class KeyFiles(unittest.TestCase):
         self.assertEqual(built[2:], self.build("b")[2:])
 
     def run_past_hashing(self, call):
-        """True when call hashed the folder, False when it stopped at the key files."""
+        """True when call hashed the folder, False when it stopped at the key files. The commit has every file."""
+        listed = [
+            {"path": p, "size": None, "blobId": None} for p in package.stage(self.folder, self.root / "staged")[0]
+        ]
         with (
             patch.object(submit_command, "check_client_version"),
             patch.object(submit_command.hub, "gate_problem", return_value=None),
+            patch.object(submit_command, "plan_folder", return_value=({"sha": "1" * 40}, "a--b@" + "1" * 12, listed)),
             patch.object(submit_command.hub, "licenses_or_fail", side_effect=Stop),
             patch.object(submit_command, "SEEDS", self.root / "seeds"),
             patch.object(submit_command.user, "read_key", return_value=None),

@@ -63,12 +63,30 @@ def hashing_threads(flag):
     return flag
 
 
-def build_torrent(src, save_dir, name, trackers, blocks=None, threads=1, key_files=True):
+def leftover_files(src, staged, problems):
+    """The error for real files that were already in staged, where the files of src are linked."""
+    return SeedError(
+        f"{staged} already has files that are not those of {src}:\n    "
+        + "\n    ".join(problems[:20])
+        + "\nRemove them, or use another --out folder"
+    )
+
+
+def build_torrent(src, save_dir, name, trackers, blocks=None, threads=1, key_files=True, files=None):
     """Stage src's files under save_dir/name, hash them and make the torrent. Returns (paths, sha256s, torrent, v1, v2).
     blocks: a proofs.BlockHashes to keep the block hashes in, or None. threads: as for hybrid.build().
-    key_files: False to stop before hashing when a file may hold a private key or passwords."""
+    key_files: False to stop before hashing when a file may hold a private key or passwords.
+    files: the files to pack, as seed/plan.py chose them, or None for a direct listing: whatever src holds."""
     print(f"==> Selecting files in {src}")
-    paths, skipped = package.stage(src, save_dir / name)
+    skipped = []
+    if files is None:
+        paths, skipped = package.stage(src, save_dir / name)
+    else:
+        paths = [f["path"] for f in files]
+        package.link_existing(src, save_dir / name, paths)
+        # Linking keeps a real file that is already there, such as one the torrent client downloaded.
+        if problems := package.differences(save_dir / name, files, staged=True):
+            raise leftover_files(src, save_dir / name, problems)
     for p in skipped:
         print(f"    skip  {p}")
     if not paths:
@@ -84,5 +102,5 @@ def build_torrent(src, save_dir, name, trackers, blocks=None, threads=1, key_fil
     print(f"    {len(paths)} files included, {len(skipped)} skipped")
     print("==> Hashing and creating the torrent")
     sums = {}  # SHA-256 of each file, filled by the same read that hashes the pieces
-    data, v1, v2 = hybrid.build(save_dir / name, trackers, sums=sums, blocks=blocks, paths=paths, threads=threads)
+    data, v1, v2 = hybrid.build(save_dir / name, trackers, paths, sums=sums, blocks=blocks, threads=threads)
     return paths, sums, data, v1, v2

@@ -7,15 +7,117 @@ from pathlib import Path
 
 import libtorrent as lt
 
+from pirateface import ui
 from pirateface.client import api
 from pirateface.config import API
 from pirateface.seed import user
 
+_MAX_RAW_BYTES = 16_000_000  # reject huge non-torrent files before reading them into memory
+
+
+def _skip_bencode(data, at):
+    """End offset of the bencoded item starting at `at` (iterative; assumes valid bencode)."""
+    depth = 0
+    while True:
+        tag = data[at : at + 1]
+        if tag in (b"l", b"d"):
+            depth += 1
+            at += 1
+            continue
+        if tag == b"e":
+            depth -= 1
+            at += 1
+        elif tag == b"i":
+            at = data.index(b"e", at + 1) + 1
+        else:
+            colon = data.index(b":", at)
+            at = colon + 1 + int(data[at:colon])
+        if depth == 0:
+            return at
+
+
+def _info_slice(data):
+    """Raw bytes of the top-level `info` dict in `data`, preserving exact infohashes without re-encoding.
+    Returns None if `info` is absent or appears more than once."""
+    if not data.startswith(b"d"):
+        return None
+    at, found = 1, None
+    while at < len(data) and data[at : at + 1] != b"e":
+        colon = data.index(b":", at)
+        key_end = colon + 1 + int(data[at:colon])
+        key = data[colon + 1 : key_end]
+        val_end = _skip_bencode(data, key_end)
+        if key == b"info":
+            if found is not None:
+                return None  # duplicate info keys are ambiguous between decoders
+            found = data[key_end:val_end]
+        at = val_end
+    return found
+
+
+def _expected_piece_layers(info):
+    """Map of {pieces root: expected piece-layer byte length} from info["file tree"] for files with
+    length > piece length, or None when info is not a valid BEP 52 file tree."""
+    piece_length = info.get(b"piece length")
+    if type(piece_length) is not int or piece_length <= 0:
+        return None
+    tree = info.get(b"file tree")
+    if not isinstance(tree, dict):
+        return None
+    expected = {}
+    stack = [tree]
+    while stack:
+        node = stack.pop()
+        for key, value in node.items():
+            if not isinstance(value, dict):
+                return None
+            if key == b"":
+                attr = value.get(b"attr", b"")
+                if not isinstance(attr, bytes):
+                    return None
+                # BEP 47 permits symlinks without a length key; regular files still require a valid length.
+                length = 0 if b"l" in attr and b"length" not in value else value.get(b"length")
+                if type(length) is not int or length < 0:
+                    return None
+                if length > piece_length:
+                    root = value.get(b"pieces root")
+                    if not isinstance(root, bytes) or len(root) != 32:
+                        return None
+                    want = ((length + piece_length - 1) // piece_length) * 32
+                    if root in expected and expected[root] != want:
+                        return None
+                    expected[root] = want
+            else:
+                stack.append(value)
+    return expected
+
+
+def _valid_piece_layers(info, layers):
+    """True when `layers` is a complete, exact-length BEP 52 piece layers dict for `info` (non-empty,
+    no missing roots, no orphan extra roots)."""
+    if not isinstance(layers, dict) or not layers:
+        return False
+    expected = _expected_piece_layers(info)
+    if not expected or set(layers.keys()) != set(expected.keys()):
+        return False
+    return all(isinstance(v, bytes) and len(v) == expected[k] for k, v in layers.items())
+
+
+def _loadable_v2_torrent(data):
+    """True when libtorrent accepts the bencoded v2/hybrid torrent (catches invalid/corrupt piece layers, #98)."""
+    try:
+        ti = lt.torrent_info(data)
+    except (RuntimeError, ValueError, TypeError):
+        return False
+    return ti.info_hashes().has_v2()
+
 
 def _scrub(data):
-    """A .torrent's info dict re-encoded on its own, or None when the bytes are not a .torrent this command
-    can re-encode. The private tracker, comments and any other decoration is dropped before the file is
-    uploaded: only the info that names the content goes to the site."""
+    """A .torrent's raw info dict (plus BEP 52 piece layers when complete and loadable), or None when the bytes
+    are not a .torrent this command can scrub. Private trackers, comments, web seeds and any other decoration
+    are dropped before the file is uploaded: only the metadata that names and verifies the content goes to
+    the site. If piece layers are missing/partial/empty/malformed, rejected by libtorrent, or push the torrent
+    over the 3 MB upload limit while info-only fits, falls back to info-only."""
     try:
         decoded = lt.bdecode(data)
     except Exception:
@@ -26,7 +128,16 @@ def _scrub(data):
     if not isinstance(info, dict):
         return None
     try:
-        return lt.bencode({b"info": info})
+        raw_info = _info_slice(data)
+        if raw_info is None:
+            return None
+        info_only = b"d4:info" + raw_info + b"e"
+        piece_layers = decoded.get(b"piece layers")
+        if info.get(b"meta version") == 2 and _valid_piece_layers(info, piece_layers):
+            with_layers = b"d4:info" + raw_info + b"12:piece layers" + lt.bencode(piece_layers) + b"e"
+            if not user.torrent_oversize(len(with_layers)) and _loadable_v2_torrent(with_layers):
+                return with_layers
+        return info_only
     except Exception:
         return None
 
@@ -70,19 +181,24 @@ def _collect(paths):
 
 
 def _read_torrent(path):
-    """The scrubbed info dict to upload, or None when this file cannot be sent. The reason is printed here,
+    """The scrubbed torrent metadata to upload, or None when this file cannot be sent. The reason is printed here,
     so the caller only counts the failure."""
+    label = ui.printable(path.name)
     try:
-        if user.torrent_oversize(path.stat().st_size):
-            print(f"too large (>3 MB): {path}")
+        if path.stat().st_size > _MAX_RAW_BYTES:
+            print(f"too large (>16 MB raw): {ui.printable(str(path))}")
             return None
         data = path.read_bytes()
     except OSError as e:
-        print(f"could not read {path}: {e.strerror or e}")
+        print(f"could not read {ui.printable(str(path))}: {e.strerror or e}")
         return None
     data = _scrub(data)
     if data is None:
-        print(f"skipped (not a valid .torrent): {path.name}")
+        print(f"skipped (not a valid .torrent): {label}")
+        return None
+    if user.torrent_oversize(len(data)):
+        print(f"too large (>3 MB): {ui.printable(str(path))}")
+        return None
     return data
 
 
@@ -91,26 +207,27 @@ def _send_torrent(key, path, data):
 
     An unreachable site stops the batch because nothing more can be sent. A response the client cannot read,
     or a body of the wrong shape, is a per-file failure so the rest of the batch still runs."""
+    label = ui.printable(path.name)
     try:
         status, body = api.restore(key, data)
     except (OSError, http.client.HTTPException) as e:
         sys.exit(f"error: could not reach {API} ({getattr(e, 'reason', e)}); nothing more was sent")
     except ValueError as e:
-        print(f"error (response unreadable): {path.name} - {e}")
+        print(f"error (response unreadable): {label} - {e}")
         return False
     if not isinstance(body, dict):
-        print(f"error (unexpected response): {path.name}")
+        print(f"error (unexpected response): {label}")
         return False
     if status == 200:
-        print(f"restored: {path.name} -> {body.get('repoId', '')} ({body.get('infohash', '')})")
+        print(f"restored: {label} -> {body.get('repoId', '')} ({body.get('infohash', '')})")
     elif status == 404:
-        print(f"not listed: {path.name}")
+        print(f"not listed: {label}")
     elif status == 409:
-        print(f"already has metadata: {path.name}")
+        print(f"already has metadata: {label}")
     elif status in (401, 403):
         sys.exit(f"error: {body.get('error', 'authentication failed')}")
     else:
-        print(f"error ({status}): {path.name} - {body.get('error', 'request failed')}")
+        print(f"error ({status}): {label} - {body.get('error', 'request failed')}")
         return False
     return True
 
@@ -122,7 +239,7 @@ def run(args):
         sys.exit("error: no .torrent files found")
     print(f"==> pf restore: {len(files)} .torrent file(s) will be uploaded to Pirate Face:")
     for p in files:
-        print(f"    {p.name}")
+        print(f"    {ui.printable(p.name)}")
     if not user.YES:
         try:
             answer = user.ask("    Type yes to upload: ")

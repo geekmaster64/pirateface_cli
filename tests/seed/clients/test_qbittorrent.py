@@ -32,7 +32,7 @@ def _sample_torrent():
     root = pathlib.Path(tmp.name) / "acme-model"
     (root / "UD-Q8_K_XL").mkdir(parents=True)
     (root / "UD-Q8_K_XL" / "part-00001.gguf").write_bytes(b"A" * 3000)
-    data, v1, v2 = hybrid.build(root, TRACKERS)
+    data, v1, v2 = hybrid.build(root, TRACKERS, ["UD-Q8_K_XL/part-00001.gguf"])
     _KEEP.append(tmp)
     return data, v1, v2
 

@@ -34,6 +34,10 @@ class Stats:
         with self.lock:
             return self._snapshot()
 
+    def snapshot_with_statuses(self):
+        with self.lock:
+            return self._snapshot(), self.statuses
+
     def _snapshot(self):
         rows, statuses = [], {}
         handles = self.handles.copy()
