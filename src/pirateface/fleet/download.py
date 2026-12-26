@@ -216,6 +216,15 @@ def _stall_error(model, fleet_dir, h, ti, pairs, cause):
     return _incomplete(f"{model.repo_id}: {cause}", folder, states, h.status().state in _CHECKING)
 
 
+def _arrived(h, indices):
+    """Those of these files that libtorrent has bytes of; all of them when it does not say."""
+    try:
+        progress = h.file_progress(lt.torrent_handle.piece_granularity)
+    except Exception:  # a handle mid-removal
+        return indices
+    return [i for i in indices if progress[i]]
+
+
 def _incomplete(cause, folder, states, checking):
     """The FetchError for a fetch that ended early, with the files already whole and the partials on disk.
     states: (plan file, bytes verified, whether it is whole). While its files are still being checked their bytes are
@@ -255,6 +264,7 @@ def _fetch_files(model, files, fleet_dir, handles, h, created, sharing, started)
     pairs = _match_plan_files(model, files, lambda path: _file_index(ti, path))
     started(ti.name(), [file for file, _ in pairs])
     indices, total = _prioritise(model, h, ti, pairs)
+    whole = False
     try:
         try:
             yield from watch_download(
@@ -275,6 +285,7 @@ def _fetch_files(model, files, fleet_dir, handles, h, created, sharing, started)
             # the next attempt re-checks it instead of starting over.
             raise _stall_error(model, fleet_dir, h, ti, pairs, e) from e
         yield from _in_background(alerts.flush_to_disk, h)
+        whole = True
     finally:
-        resume.expect_fetched(fleet_dir, model.infohash, ti)
+        resume.expect_fetched(fleet_dir, model.infohash, ti, () if whole else _arrived(h, indices))
     return ti.name(), tuple(file for file, _ in pairs)

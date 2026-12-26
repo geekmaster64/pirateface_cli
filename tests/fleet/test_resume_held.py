@@ -355,6 +355,40 @@ class ResumeHeldTests(_HeldTorrent):
     def test_a_file_changed_after_a_stalled_fetch_is_not_trusted(self):
         self._fail_change_and_fetch_again(self._stall())
 
+    def test_a_file_changed_before_its_fetch_stalled_is_not_trusted(self):
+        self._lose_before_the_stall(lambda other: other.write_bytes(b"[]"))
+
+    def test_a_file_deleted_before_its_fetch_stalled_is_not_trusted(self):
+        self._lose_before_the_stall(Path.unlink)
+
+    def test_a_file_changed_before_its_slow_fetch_was_closed_is_not_trusted(self):
+        self._check()
+        other = self.target.with_name("config.json")
+
+        def slow(*args, **kwargs):
+            yield from watch(*args, **kwargs)
+            self._wait_for(lambda: other.exists() and other.read_bytes() == b"{}")
+            other.write_bytes(b"[]")
+            yield True
+
+        watch = download.watch_download
+        with mock.patch.object(download, "watch_download", slow):
+            self._fetch({"config.json": 2}, self._seed_session(), until=True)
+        self._wait_for(lambda: self.handles[self.ih].status().state in resume._COMPLETE)
+        self.assertEqual(save_resume(self.fleet, self.held, self.handles), 0)
+
+    def test_a_stall_without_any_bytes_keeps_the_torrent_trusted(self):
+        self._check()
+
+        def stall(*_args, **_kwargs):
+            yield False
+            raise TimeoutError("stalled")
+
+        with mock.patch.object(download, "watch_download", stall):
+            self._fetch({"config.json": 2}, self._session())
+        self._wait_for(lambda: self.handles[self.ih].status().state in resume._COMPLETE)
+        self.assertEqual(save_resume(self.fleet, self.held, self.handles), 1)
+
     def test_restored_params_keep_the_new_trackers_and_refuse_another_torrent(self):
         self._save()
         atp = lt.add_torrent_params()
@@ -376,6 +410,21 @@ class ResumeHeldTests(_HeldTorrent):
 
         watch = download.watch_download
         return mock.patch.object(download, "watch_download", stall)
+
+    def _lose_before_the_stall(self, change):
+        """A file arrives whole and changes while its fetch still runs; then the fetch stalls."""
+        self._check()
+        other = self.target.with_name("config.json")
+
+        def lose():
+            self._wait_for(lambda: other.exists() and other.read_bytes() == b"{}")
+            change(other)
+
+        with self._stall(lose):
+            self._fetch({"config.json": 2}, self._seed_session())
+        self._wait_for(lambda: self.handles[self.ih].status().state in resume._COMPLETE)
+        self.assertEqual(save_resume(self.fleet, self.held, self.handles), 0)
+        self.assertFalse(self.saved.exists())
 
     def _fail_change_and_fetch_again(self, failure):
         """The first fetch fails after its bytes arrive, and the file changes before the next one."""

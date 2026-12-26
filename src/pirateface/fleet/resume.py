@@ -5,6 +5,7 @@ behind a list of those, taken before libtorrent checked the files, and used only
 
 import json
 import sys
+from pathlib import Path
 
 import libtorrent as lt
 
@@ -15,6 +16,7 @@ from pirateface.fleet.store import RESUME_DIR, is_resume_data, torrent_dir
 
 _COMPLETE = (lt.torrent_status.seeding, lt.torrent_status.finished)
 _MIN_CAP = 8 * 1024 * 1024
+_UNSURE = "unsure"  # in place of a file's size and time: equal to no file on disk
 _expected = {}  # (fleet dir, infohash) -> the files as they were before libtorrent checked them, or once it had fetched them
 
 
@@ -28,12 +30,15 @@ def forget(fleet_dir, infohash):
     _expected.pop((fleet_dir, infohash), None)
 
 
-def expect_fetched(fleet_dir, infohash, ti):
+def expect_fetched(fleet_dir, infohash, ti, unsure=()):
     """After a fetch, record the files it created. A file that was there before keeps its old record: if it differs
-    now, the fetch may have completed it or something else changed it, so the next start checks the torrent."""
+    now, the fetch may have completed it or something else changed it, so the next start checks the torrent.
+    unsure: the indexes of the files that a fetch which ended early has bytes of. One of them may have changed or gone
+    since those bytes were verified, so what is there now is not recorded as good: the next start checks the torrent."""
     old = _expected.get((fleet_dir, infohash))
     if old is not None:
         now = _snapshot(fleet_dir, infohash, ti)
+        now.update((Path(ti.files().file_path(i)).as_posix(), _UNSURE) for i in unsure)
         _expected[fleet_dir, infohash] = {
             path: record if path.endswith(".parts") else old.get(path) or record for path, record in now.items()
         }
