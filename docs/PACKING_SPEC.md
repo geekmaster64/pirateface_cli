@@ -1,6 +1,17 @@
-# Model Packing Standard v1.1
+# Model Packing Standard v1.2
 
 Help keep open-weight models free: install with `uv tool install pirateface` and seed with `pirateface seed --budget 10GiB`.
+
+## Changes from v1.1
+
+Only the pad path rule in Section 5 is narrower. v1.1 allowed two pad path conventions: numbered (`.pad/<n>-<length>`) and bare (`.pad/<length>`). v1.2 allows only the numbered one and defines how `n` counts. The v1.1 text is [this file at tag `v0.3.22`](https://github.com/pirateface/pirateface_cli/blob/v0.3.22/docs/PACKING_SPEC.md).
+
+- `info.name`, file selection, sort order, piece length and hashing are the same as in v1.1.
+- Every v1.2 torrent is also a valid v1.1 torrent with the same infohashes.
+- Existing v1.1 torrents with pads numbered this way are v1.2 torrents. They keep their infohashes and need no re-hash.
+- Torrents with no pads (one file, or every file ends on a piece edge) are v1.2 torrents too and keep their infohashes.
+- Existing v1.1 torrents with bare pads stay valid v1.1 torrents, but they are not v1.2 torrents.
+- The Python example in the v1.1 document numbered pads by the position of the real file. The number differs when a piece-aligned or 0-byte file comes before a padded one, and torrents numbered that way are not v1.2 torrents. pf itself never numbered pads that way.
 
 ## Overview
 
@@ -17,7 +28,7 @@ This standard fixes those choices:
 - **v2 hashes:** each non-empty file gets a BEP 52 merkle root built from 16 KiB blocks.
 - **`info` dictionary:** exactly six keys, hashed once with SHA-1 (v1, `btih`) and once with SHA-256 (v2, `btmh`).
 
-**Conformance target:** the `info` dictionary must be byte-identical to the output of the reference hybrid builder (`seed/hybrid.py` @ `e1c7dcc`).
+**Conformance target:** the `info` dictionary must be byte-identical to the output of the reference hybrid builder ([`src/pirateface/seed/hybrid.py`](https://github.com/pirateface/pirateface_cli/blob/v0.3.22/src/pirateface/seed/hybrid.py) at tag `v0.3.22`, commit `4f2e5be0577bb8d9041a47ff810e3c641520cff0`).
 
 ## 1. Bencoding, `info` Keys, and Infohashes
 
@@ -68,7 +79,7 @@ This section fixes the root name and the torrent shape. Both are inside `info`, 
 Selection differs by flow:
 
 - **Staged (`package.stage`: `pf submit`, unlisted `pf seed`):** excludes any POSIX relative path matching `(^|/)(\.|__pycache__/|id_rsa)|\.(pem|key|incomplete|lock|part)$` (drops dotfiles and dot-directories such as `.gitattributes`, `.git/`, `.pad/`).
-- **Unstaged (`hybrid.files_under`):** includes all files (including dotfiles), excluding only a top-level `.pad` directory.
+- **Unstaged (a folder packed without the staged filter; no pf command does this):** includes all files (including dotfiles), excluding only a top-level `.pad` directory.
 - **Work lease (`pf work`):** packs the leased file list minus the paths excluded by the staged filter.
 
 ### Path rules
@@ -138,12 +149,12 @@ Below, `plen` is the piece length from Section 4 and `size` is the real file siz
 - When applied, for every real file (including the last), `pad = (-size) % plen`. If `pad > 0`, append `pad` zero bytes to the v1 stream and append a pad entry immediately after that file in `files`.
 - `pieces` is the concatenation of 20-byte SHA-1 digests of each `plen`-byte chunk of the (file + pad) stream in sort order.
 
-**Pad path conventions change both infohashes** because `files` is inside `info`, even when `pieces` and `file tree` are identical. Two conventions exist in live torrents:
+**The pad path is exactly `[".pad", f"{n}-{pad}"]`.** It is inside `info`, so any other pad path changes both infohashes, even when `pieces` and `file tree` are identical.
 
-- **Indexed (`hybrid.py`):** `[".pad", f"{n}-{pad}"]` (`n` starts at 1).
-- **Bare (BEP 47 / libtorrent `create_torrent`):** `[".pad", f"{pad}"]`.
-
-Match the original convention to reproduce an existing infohash.
+- `n` is a 1-based counter of emitted pad files: the first pad entry in `files` has `n = 1`, the second `n = 2`, and so on, with no gaps.
+- `n` goes up only when `pad > 0`. Files that end on a piece edge and 0-byte files emit no pad and do not advance `n`.
+- `n` is not the index of the real file. If a piece-aligned file and a 0-byte file come before the first file that needs a pad, that pad is still number 1.
+- The last file follows the same rule: it gets the next number when it needs a pad.
 
 ### BEP 52 v2 Merkle trees
 
@@ -168,25 +179,32 @@ For `size > plen`, `piece_roots` has one root per piece:
 
 `piece layers` sits outside `info`. Its values are unpadded and keyed by the raw 32-byte root.
 
-## 6. Live Test Vectors (v1.1)
+## 6. Test Vectors (v1.2)
 
-These live torrents are packed under v1.1, whose `info.name` is `<org>--<repo>@<commit_12>`. Both pad conventions are represented: `DeepNarra/Paham` uses bare `.pad/<len>` and `unsloth/Qwen4-35B-A3B-GGUF` uses indexed `.pad/<n>-<len>`.
+### Live torrent
 
-Fetch `.torrent` from `https://api.pirateface.co/api/torrents/<v1>.torrent` (`User-Agent: pirateface/0.3.20`).
+This live torrent was packed under v1.1. Its pads are numbered as Section 5 requires, so it is also a v1.2 torrent.
+
+Fetch `.torrent` from `https://api.pirateface.co/api/torrents/<v1>.torrent` (`User-Agent: pirateface/0.3.22`).
 
 | Repo @ revision | `name` | Files / pads | `total_size` | `piece length` | v1 (`btih`) / v2 (`btmh`) |
 | --- | --- | --- | --- | --- | --- |
-| `DeepNarra/Paham` @ `3e22aa0741b856d64e3276538d9822e8550a5c16` | `DeepNarra--Paham@3e22aa0741b8` | 9 / 9 bare `.pad/<len>` | `21,118,717` | `262,144` (256 KiB, 88 pcs) | `17f0fa7e817ed3acf636fb6aed8e28ff08c00e77` / `1f6fb9ecb4323eeaa76fee2e1cbb66d7dfecaf7879de3b61b38f917face6b59b` |
-| `unsloth/Qwen4-35B-A3B-GGUF` @ `3260a77d6f04ad2a5b227b1915b6a1d148140fad` | `unsloth--Qwen4-35B-A3B-GGUF@3260a77d6f04` | 10 / 10 indexed `.pad/<n>-<len>` | `39,149,038,531` | `33,554,432` (32 MiB, 1,174 pcs) | `1049f55cea4442bc4af91911b3b0c22bc374913e` / `cbfd48d26a7b5c8f4a5eddd690290ddc1b42edde0946b08fa98ae663323fde1c` |
+| `unsloth/Qwen4-35B-A3B-GGUF` @ `3260a77d6f04ad2a5b227b1915b6a1d148140fad` | `unsloth--Qwen4-35B-A3B-GGUF@3260a77d6f04` | 10 / 10 numbered `.pad/<n>-<len>` | `39,149,038,531` | `33,554,432` (32 MiB, 1,174 pcs) | `1049f55cea4442bc4af91911b3b0c22bc374913e` / `cbfd48d26a7b5c8f4a5eddd690290ddc1b42edde0946b08fa98ae663323fde1c` |
 
 ### Offline verification
 
-Packing `a/b` = `b"x" * 16385` and `a.txt` = `b"hello"` under root name `unsloth--Qwen4-35B-A3B-GGUF@3ef64303abd0` (a v1.1 repo@revision name) produces a 477-byte canonical `info` with the `btih` and `btmh` asserted below.
+Both vectors use the root name `unsloth--Qwen4-35B-A3B-GGUF@3ef64303abd0` (a repo@revision name):
+
+- **Two padded files:** `a/b` = `b"x" * 16385` and `a.txt` = `b"hello"` give a 477-byte canonical `info`. The torrent is the same as in v1.1.
+- **Pad counter:** `a.bin` = `b"x" * 262144` (exactly one piece), `b.txt` = `b""` and `c.txt` = `b"hello"` give a 480-byte canonical `info`. The only pad is `.pad/1-262139`. Numbering it by the position of the real file gives `.pad/3-262139` and different infohashes.
+
+The cases in [`tests/packing/v1.2.json`](https://github.com/pirateface/pirateface_cli/blob/main/tests/packing/v1.2.json) cover the full standard. Its `empty-files` and `sizes-and-padding` cases also fail when pads are numbered by file position.
+
+The example takes files that are already in sort order and no larger than one piece.
 
 ```python
 import hashlib
 
-FILES = [(["a", "b"], b"x" * 16385), (["a.txt"], b"hello")]
 NAME = "unsloth--Qwen4-35B-A3B-GGUF@3ef64303abd0"
 PLEN = 256 * 1024
 BLOCK = 16384
@@ -215,26 +233,41 @@ def bencode(x):
     return b"d" + b"".join(bencode(k) + bencode(x[k]) for k in sorted(x)) + b"e"
 
 
-stream, files, tree = b"", [], {}
-for idx, (parts, data) in enumerate(FILES, start=1):
-    leaves = [hashlib.sha256(data[i : i + BLOCK]).digest() for i in range(0, len(data), BLOCK)]
-    root = merkle(leaves, ZERO)
-    node = tree
-    for p in parts:
-        node = node.setdefault(p, {})
-    node[""] = {"length": len(data), "pieces root": root}
-    files.append({"length": len(data), "path": parts})
-    pad = -len(data) % PLEN
-    stream += data + b"\x00" * pad
-    if pad:
-        files.append({"attr": "p", "length": pad, "path": [".pad", f"{idx}-{pad}"]})
+def pack(real_files):
+    stream, files, tree = b"", [], {}
+    pad_count = 0  # emitted pad files, not real files
+    for parts, data in real_files:
+        entry = {"length": len(data)}
+        if data:  # a 0-byte file has no pieces root
+            leaves = [hashlib.sha256(data[i : i + BLOCK]).digest() for i in range(0, len(data), BLOCK)]
+            entry["pieces root"] = merkle(leaves, ZERO)
+        node = tree
+        for p in parts:
+            node = node.setdefault(p, {})
+        node[""] = entry
+        files.append({"length": len(data), "path": parts})
+        pad = -len(data) % PLEN if len(real_files) > 1 else 0  # a single file gets no pad
+        stream += data + b"\x00" * pad
+        if pad:
+            pad_count += 1
+            files.append({"attr": "p", "length": pad, "path": [".pad", f"{pad_count}-{pad}"]})
+    pieces = b"".join(hashlib.sha1(stream[i : i + PLEN]).digest() for i in range(0, len(stream), PLEN))
+    return bencode(
+        {"file tree": tree, "files": files, "meta version": 2, "name": NAME, "piece length": PLEN, "pieces": pieces}
+    )
 
-pieces = b"".join(hashlib.sha1(stream[i : i + PLEN]).digest() for i in range(0, len(stream), PLEN))
-info = {"file tree": tree, "files": files, "meta version": 2, "name": NAME, "piece length": PLEN, "pieces": pieces}
-enc = bencode(info)
-assert len(enc) == 477
-assert hashlib.sha1(enc).hexdigest() == "74315edc8eadb7c1473b4d10134190175f932a36"
-assert hashlib.sha256(enc).hexdigest() == "d0ec013e7d72f63c5e181f81e1d0defffdb2a0343fb1d72621c678af412d0815"
+
+# Two padded files
+info = pack([(["a", "b"], b"x" * 16385), (["a.txt"], b"hello")])
+assert len(info) == 477
+assert hashlib.sha1(info).hexdigest() == "74315edc8eadb7c1473b4d10134190175f932a36"
+assert hashlib.sha256(info).hexdigest() == "d0ec013e7d72f63c5e181f81e1d0defffdb2a0343fb1d72621c678af412d0815"
+
+# Pad counter: a piece-aligned file and a 0-byte file before the only file that needs a pad
+info = pack([(["a.bin"], b"x" * PLEN), (["b.txt"], b""), (["c.txt"], b"hello")])
+assert len(info) == 480
+assert hashlib.sha1(info).hexdigest() == "bfcf7fc58a7ca0990bb5dc9c6df7385d97604158"
+assert hashlib.sha256(info).hexdigest() == "bd44994903a99ee8b5dbbe2b28eb005279ddac7ecbed4d83da00325ff6da2531"
 ```
 
 ---

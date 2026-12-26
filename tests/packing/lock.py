@@ -29,10 +29,10 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-CURRENT = "v1.1.json"  # the packing version pf must follow
+CURRENT = "v1.2.json"  # the packing version pf must follow
 # The site publishes this file from main, so an edit is public at once. SHA-256 of its text without the one part that
 # may change, the version of pf in the User-Agent example (see USER_AGENT).
-SPEC_TEXT = ("docs/PACKING_SPEC.md", "c70584a406ee8cd3da2129a279d3b03de166b844cade7be1e64c592bf581eee9")
+SPEC_TEXT = ("docs/PACKING_SPEC.md", "774f4ee0671175919cbd09792ca51c0a1703d90354705ef981293c94c2213bd1")
 THREADS = (1, 4)
 CONSENT = ("--include-key-files",)  # options of pf submit and pf seed; passed to a pf that has them
 REFUSAL = """\
