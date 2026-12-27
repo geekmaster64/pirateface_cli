@@ -207,6 +207,17 @@ class ResumeHeldTests(_HeldTorrent):
         self.assertEqual(resume.save_checked(self.fleet, self.held, self.handles), 0)  # already on disk
         self.assertNotIn(lt.torrent_status.checking_files, self._restart())
 
+    @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "needs file permissions")
+    def test_an_unreadable_file_is_checked_again(self):
+        self._save()
+        self.target.chmod(0)
+        try:
+            atp = lt.add_torrent_params()
+            atp.ti = lt.torrent_info(self.data)
+            self.assertIsNone(resume.attach_resume(atp, self.fleet, self.ih))
+        finally:
+            self.target.chmod(0o600)
+
     def test_a_change_after_that_save_is_not_kept(self):
         self._check()
         self.assertEqual(resume.save_checked(self.fleet, self.held, self.handles), 1)

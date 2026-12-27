@@ -244,7 +244,7 @@ def attach_resume(atp, fleet_dir, torrent):
             return None
         head, _, blob = raw.partition(b"\n")
         files = json.loads(head)
-        if files != _snapshot(fleet_dir, torrent, atp.ti):
+        if files != _snapshot(fleet_dir, torrent, atp.ti) or not _opens(fleet_dir, torrent, files):
             return None
         parsed = lt.read_resume_data(blob)
         if str(parsed.info_hashes.get_best()) != str(atp.ti.info_hashes().get_best()):
@@ -282,6 +282,22 @@ def _path(fleet_dir, torrent):
 def _cap(ti):
     """Resume data is about 0.2% of a torrent."""
     return max(_MIN_CAP, ti.total_size() // 100)
+
+
+def _opens(fleet_dir, torrent, files):
+    """False when a file the resume data names cannot be opened. Its size and modification time can still match,
+    and trusting the data would skip the check that has to see the failure."""
+    root = torrent_dir(fleet_dir, torrent) if isinstance(torrent, str) else Path(fleet_dir)
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    for name, record in files.items():
+        if record is None:
+            continue
+        try:
+            fd = os.open(root / name, flags)
+        except OSError:
+            return False
+        os.close(fd)
+    return True
 
 
 def _snapshot(fleet_dir, torrent, ti):
