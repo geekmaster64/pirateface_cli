@@ -1,7 +1,9 @@
-"""Resume data for a clean Smart Seeding restart.
+"""Resume data for a Smart Seeding restart.
 
 libtorrent's resume data records which pieces are done, not each file's size or modification time. It is saved
 behind a list of those, taken before libtorrent checked the files, and used only while every file still matches.
+A torrent that has finished its check is saved while pf is still running: a kill does not reach the save on the
+way out, and the next start would otherwise read every file again.
 
 A held torrent is named here by its infohash. The per-file torrent of a held file (fleet/per_file.py) is named by that
 file's manifest entry, and its record by the entry's (infohash, path): it reads the one file in the model's folder."""
@@ -11,6 +13,7 @@ import json
 import os
 import stat
 import sys
+import threading
 from pathlib import Path
 
 import libtorrent as lt
@@ -25,6 +28,8 @@ _COMPLETE = (lt.torrent_status.seeding, lt.torrent_status.finished)
 _MIN_CAP = 8 * 1024 * 1024
 _UNSURE = "unsure"  # in place of a file's size and time: equal to no file on disk
 _expected = {}  # (fleet dir, infohash or (infohash, path)) -> the files as they were before libtorrent checked them, or once it had fetched them
+_saved_record = {}  # (fleet dir, record key) -> token of the record last written, or ("error", token)
+_save_lock = threading.Lock()  # one save at a time: two waiters would take each other's resume alert
 
 
 def _record_key(torrent):
@@ -69,6 +74,15 @@ def expect_fetched(fleet_dir, infohash, ti, fetched=(), unsure=()):
         files[path] = now[path]
 
 
+def _discard(dest):
+    """Remove a resume file that no longer matches the files. A symlink is left alone."""
+    if dest is None or is_link(dest):
+        return
+    with contextlib.suppress(OSError):
+        if dest.is_file():
+            dest.unlink()
+
+
 def _safe_dest(fleet_dir, torrent):
     """Target path when it stays inside fleet_dir/resume and neither folder nor file is a symlink or junction."""
     folder, dest = fleet_dir / RESUME_DIR, _path(fleet_dir, torrent)
@@ -81,32 +95,84 @@ def _name(fs, i):
     return Path(fs.file_path(i)).as_posix()
 
 
-def save_resume(fleet_dir, held, handles, file_handles=None):
-    """Write resume data for every complete held torrent whose files did not change since they were checked, and for
-    the per-file torrents (file_handles) of complete held files."""
+def _complete_handles(held, handles, file_handles):
+    """(torrent, handle) of every complete held torrent and of the per-file torrent of each complete held file."""
     file_handles = file_handles or {}
     whole = {(entry.infohash, entry.path): entry for entry in held.entries if not entry.partial}
     torrents = [(infohash, handles[infohash]) for infohash in {infohash for infohash, _ in whole} & handles.keys()]
     torrents += [(entry, file_handles[key]) for key, entry in whole.items() if key in file_handles]
-    saved, failures = 0, []
-    for torrent, handle in torrents:
-        try:
-            saved += _save_one(fleet_dir, torrent, handle)
-        except Exception as e:
-            failures.append(f"[pirateface] smart-seed: no resume data for {_path(fleet_dir, torrent).stem}: {e}")
+    return torrents
 
-    def report():
-        for line in failures:
-            print(line, file=sys.stderr)
-        print(
-            f"[pirateface] smart-seed: saved resume data for {saved} of {len(torrents)} held torrents; "
-            "the next start checks any others",
-            flush=True,
-        )
 
-    if torrents:
-        ui.briefly(report)
-    return saved
+def save_resume(fleet_dir, held, handles, file_handles=None):
+    """Write resume data for every complete held torrent whose files did not change since they were checked, and for
+    the per-file torrents (file_handles) of complete held files."""
+    with _save_lock:  # the way out waits for a check that is being saved, instead of sharing its alert
+        torrents = _complete_handles(held, handles, file_handles)
+        saved, failures = 0, []
+        for torrent, handle in torrents:
+            try:
+                saved += _save_one(fleet_dir, torrent, handle)
+            except Exception as e:
+                failures.append(f"[pirateface] smart-seed: no resume data for {_path(fleet_dir, torrent).stem}: {e}")
+
+        def report():
+            for line in failures:
+                print(line, file=sys.stderr)
+            print(
+                f"[pirateface] smart-seed: saved resume data for {saved} of {len(torrents)} held torrents; "
+                "the next start checks any others",
+                flush=True,
+            )
+
+        if torrents:
+            ui.briefly(report)
+        return saved
+
+
+def save_checked(fleet_dir, held, handles, file_handles=None):
+    """Save resume data for held torrents whose check has finished, while pf is still running.
+
+    A kill never reaches save_resume. One that already finished is written here, and a later start skips its
+    files. A file that has changed since the check is not kept. Returns how many were written this call.
+    Does nothing if a save is already in progress, so the way out is not blocked on this call."""
+    if not _save_lock.acquire(blocking=False):
+        return 0
+    try:
+        saved = 0
+        for torrent, handle in _complete_handles(held, handles, file_handles):
+            key = (fleet_dir, _record_key(torrent))
+            record = _expected.get(key)
+            if record is None:
+                continue
+            token = json.dumps(record, sort_keys=True)
+            dest = _safe_dest(fleet_dir, torrent)
+            previous = _saved_record.get(key)
+            if previous == ("error", token) or (previous == token and dest is not None and dest.is_file()):
+                continue
+            try:
+                wrote = _save_one(fleet_dir, torrent, handle)
+            except Exception as e:
+                _saved_record[key] = ("error", token)  # a resume over the cap will not succeed on the next pass
+                print(
+                    f"[pirateface] smart-seed: no resume data for {_path(fleet_dir, torrent).stem}: {e}",
+                    file=sys.stderr,
+                )
+                continue
+            if not wrote:
+                if dest is not None and not dest.is_file():
+                    _saved_record.pop(key, None)  # it was dropped, or never written: try again once the check is done
+                continue
+            _saved_record[key] = token
+            saved += 1
+            if isinstance(torrent, str):
+                repo = next((entry.repo_id for entry in held.entries if entry.infohash == torrent), torrent)
+            else:
+                repo = torrent.repo_id
+            ui.say(f"[pirateface] smart-seed: saved resume data for {ui.printable(repo)}; a restart can skip its check")
+        return saved
+    finally:
+        _save_lock.release()
 
 
 def _save_one(fleet_dir, torrent, handle):
@@ -125,7 +191,12 @@ def _save_one(fleet_dir, torrent, handle):
             return False
         ti = handle.torrent_file()
         blob = alerts.resume_data(handle, flags=int(lt.save_resume_flags_t.flush_disk_cache))
-    if not blob or _snapshot(fleet_dir, torrent, ti) != files:
+    if ti is None:
+        return False
+    if _snapshot(fleet_dir, torrent, ti) != files:
+        _discard(dest)  # a file changed after an earlier save: that resume data would skip a check it must not
+        return False
+    if not blob:
         return False
     data = json.dumps(files).encode() + b"\n" + blob
     if len(data) > _cap(ti):

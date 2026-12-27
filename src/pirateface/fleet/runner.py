@@ -30,7 +30,7 @@ from pirateface.fleet.live import shown
 from pirateface.fleet.node import node_id
 from pirateface.fleet.plan import PlanFile, PlanModel
 from pirateface.fleet.rates import RateSnapshot
-from pirateface.fleet.resume import forget, prepare, prune_resume, save_resume
+from pirateface.fleet.resume import forget, prepare, prune_resume, save_checked, save_resume
 from pirateface.fleet.stats import reporting
 from pirateface.fleet.store import (
     STAGE,
@@ -368,13 +368,20 @@ def _count(entries):
 
 
 def _say_seeding(kept, held, handles):
-    """Say once that others can download the kept files, when the client has checked them all."""
+    """Say once that others can download the kept files, when the client has checked them all.
+
+    Each torrent is saved as its check finishes. The save on the way out does not run when the process is killed,
+    and a restart would otherwise read these files again."""
     checked = {}
     while waiting := {entry.infohash for entry in kept} & handles.keys() - checked.keys():
         time.sleep(2)
         for infohash in waiting:
             if files := _checked(handles.get(infohash)):
                 checked[infohash] = files
+        with contextlib.suppress(Exception):  # seeding continues if one resume file cannot be written
+            save_checked(held.fleet_dir, held, handles)
+    with contextlib.suppress(Exception):
+        save_checked(held.fleet_dir, held, handles)
     whole = [entry for entry in kept if entry in held.entries and checked.get(entry.infohash, {}).get(entry.path)]
     if whole:
         ready = f"from the last run {'is' if len(whole) == 1 else 'are'} checked and ready for others to download"
@@ -516,6 +523,9 @@ def _apply(budget_bytes, current, fleet_dir, held, client, stats=None, reserve=0
     _count_stalls(_fetch_all(decision.jobs, held, client, stats, rejected))
     _say_full(budget_bytes, fleet_dir, held, len(decision.skipped), reserve)
     held.save()
+    if isinstance(client, Session):  # a check that finished during this plan is on disk before the next long wait
+        with contextlib.suppress(Exception):
+            save_checked(fleet_dir, held, client.handles, client.file_handles)
 
 
 def _say_full(budget_bytes, fleet_dir, held, count, reserve):

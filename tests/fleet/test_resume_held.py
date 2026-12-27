@@ -199,6 +199,21 @@ class ResumeHeldTests(_HeldTorrent):
         self._run()
         self.assertNotIn(lt.torrent_status.checking_files, self._restart())
 
+    def test_a_finished_check_is_saved_while_pf_is_still_running(self):
+        self._check()
+        self.assertFalse(self.saved.exists())
+        self.assertEqual(resume.save_checked(self.fleet, self.held, self.handles), 1)
+        self.assertEqual(self.saved.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(resume.save_checked(self.fleet, self.held, self.handles), 0)  # already on disk
+        self.assertNotIn(lt.torrent_status.checking_files, self._restart())
+
+    def test_a_change_after_that_save_is_not_kept(self):
+        self._check()
+        self.assertEqual(resume.save_checked(self.fleet, self.held, self.handles), 1)
+        self._change()
+        self.assertEqual(save_resume(self.fleet, self.held, self.handles), 0)
+        self.assertFalse(self.saved.exists())
+
     @unittest.skipUnless(os.name == "posix", "SIGTERM ends the process on Windows")
     def test_sigterm_saves_and_then_ends_the_process(self):
         ended = []
