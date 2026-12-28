@@ -13,7 +13,7 @@ from pirateface.seed.user import read_key
 
 HEARTBEAT_SECONDS = 5 * 60  # one beat every five minutes while Smart Seeding runs
 TIMEOUT = 10  # a beat is fire-and-forget: a slow endpoint is skipped, never waited on
-MAX_ACTIVE_INFOHASHES = 500  # the most active Smart Seeding torrents one beat reports
+MAX_ACTIVE_INFOHASHES = 500  # file roots and infohashes one beat reports; the body stays under the site's limit
 
 _last_refused_status = None  # the HTTP status of the last refused beat: the same refusal is logged once
 
@@ -34,9 +34,65 @@ def _active(entries, value_of, pattern):
     return values
 
 
+def _torrent_groups(entries):
+    """Entries grouped by infohash, in the order each torrent and each of its files was first seen."""
+    groups = {}
+    order = []
+    for entry in entries:
+        key = str(getattr(entry, "infohash", "") or "").strip().lower()
+        bucket = groups.get(key)
+        if bucket is None:
+            groups[key] = bucket = []
+            order.append(key)
+        bucket.append(entry)
+    return order, groups
+
+
+def _pick(entries, take, seen, limit):
+    """Up to `limit` entries whose take() token is new.
+
+    One file from each torrent comes out before a second file from any torrent. A token of None, or one
+    already in `seen`, tries the next file of that same torrent instead of giving the turn away. The
+    site counts a model from any one of its file roots, and the beat can name at most MAX_ACTIVE_INFOHASHES
+    of them. Walking the held list in order spent that on the oldest torrent's shards, so a model finished
+    later never reached /seed.
+    """
+    order, groups = _torrent_groups(entries)
+    chosen = []
+    while len(chosen) < limit:
+        added = False
+        for key in order:
+            bucket = groups[key]
+            while bucket and len(chosen) < limit:
+                entry = bucket.pop(0)
+                token = take(entry)
+                if token is None or token in seen:
+                    continue
+                seen.add(token)
+                chosen.append(entry)
+                added = True
+                break
+            if len(chosen) == limit:
+                return chosen
+        if not added:
+            return chosen
+    return chosen
+
+
+def _root_token(entry):
+    """The file root a beat can name, or None. A missing root falls back to the infohash, as held_roots() does."""
+    root = str(getattr(entry, "file_root", "") or getattr(entry, "infohash", "")).strip().lower()
+    if _HEX40_OR_64.fullmatch(root):
+        return root
+    return None
+
+
 def _active_file_roots(entries):
-    """The held files' file roots for the beat: deduplicated, lowercased, only well-formed file roots, at most MAX_ACTIVE_INFOHASHES of them. Accepts 40-hex v1 file roots and 64-hex file roots (the backend matches both fr.root 64-hex and fr.infohash 40-hex). Falls back to the infohash, as held_roots() does, when an entry carried no file root."""
-    return _active(entries, lambda entry: entry.file_root or entry.infohash, _HEX40_OR_64)
+    """The held files' file roots for the beat: deduplicated, lowercased, only well-formed file roots, at most
+    MAX_ACTIVE_INFOHASHES of them, spread so each torrent keeps a root while any torrent is still uncovered.
+    Accepts 40-hex v1 file roots and 64-hex file roots (the backend matches both fr.root 64-hex and
+    fr.infohash 40-hex)."""
+    return [_root_token(entry) for entry in _pick(entries, _root_token, set(), MAX_ACTIVE_INFOHASHES)]
 
 
 def _active_infohashes(entries):
@@ -69,32 +125,32 @@ def _file_rate(item, rates, progress, default_progress):
 
 
 def _file_rates(entries, pending, rates, progress):
-    """The file_rates list: one dedup pass over the held entries (default progress 1.0) then the pending
-    plan files (default progress 0.0), held winning the dedup, keyed by (infohash, path) and file_root."""
+    """The file_rates list: held entries first (default progress 1.0), then the pending plan files (default
+    progress 0.0). Held wins the dedup. The same cap and the same per-torrent spread as the file roots:
+    one file of each held torrent, then another, and a pending file only fills a slot the held files left
+    open. Keyed by (infohash, path) and file_root."""
     rates = rates or {}
     progress = progress or {}
-    seen_keys = set()
     seen_roots = set()
-    file_rates = []
+    seen_keys = set()
 
-    def add(item, default_progress):
-        if len(file_rates) == MAX_ACTIVE_INFOHASHES:
-            return  # the same cap the beat's other lists keep: one entry per file is bounded too
-        rate = _file_rate(item, rates, progress, default_progress)
-        if rate is None:
-            return
-        key = (item.infohash, item.path)
-        if key in seen_keys or rate["file_root"] in seen_roots:
-            return
-        seen_keys.add(key)
-        seen_roots.add(rate["file_root"])
-        file_rates.append(rate)
+    def take(default_progress):
+        def token(item):
+            rate = _file_rate(item, rates, progress, default_progress)
+            if rate is None:
+                return None
+            key = (item.infohash, item.path)
+            if key in seen_keys:
+                return None
+            seen_keys.add(key)
+            return rate["file_root"]
 
-    for entry in entries:
-        add(entry, 1.0)
-    for item in pending or []:
-        add(item, 0.0)
-    return file_rates
+        return token
+
+    held = _pick(entries, take(1.0), seen_roots, MAX_ACTIVE_INFOHASHES)
+    waiting = _pick(pending or [], take(0.0), seen_roots, MAX_ACTIVE_INFOHASHES - len(held))
+    chosen = [(entry, 1.0) for entry in held] + [(item, 0.0) for item in waiting]
+    return [_file_rate(item, rates, progress, default) for item, default in chosen]
 
 
 def payload(budget_bytes, entries, rates=None, download_bps=0, progress=None, pending=None, node_id=None, name=None):
