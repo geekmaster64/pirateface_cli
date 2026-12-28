@@ -32,6 +32,10 @@ _saved_record = {}  # (fleet dir, record key) -> token of the record last writte
 _save_lock = threading.Lock()  # one save at a time: two waiters would take each other's resume alert
 
 
+class _OverCapError(ValueError):
+    """The resume data is over the size limit, so the next save will not fit either."""
+
+
 def _record_key(torrent):
     return torrent if isinstance(torrent, str) else (torrent.infohash, torrent.path)
 
@@ -45,6 +49,7 @@ def forget(fleet_dir, key):
     """Drop the record of a torrent that left the session, or whose check may begin before a new one is taken.
     key: its infohash, or the (infohash, path) of a per-file torrent."""
     _expected.pop((fleet_dir, key), None)
+    _saved_record.pop((fleet_dir, key), None)
 
 
 def expect_fetched(fleet_dir, infohash, ti, fetched=(), unsure=()):
@@ -138,8 +143,8 @@ def save_checked(fleet_dir, held, handles, file_handles=None):
     Does nothing if a save is already in progress, so the way out is not blocked on this call."""
     if not _save_lock.acquire(blocking=False):
         return 0
+    saved, failures, saved_lines = 0, [], []
     try:
-        saved = 0
         for torrent, handle in _complete_handles(held, handles, file_handles):
             key = (fleet_dir, _record_key(torrent))
             record = _expected.get(key)
@@ -153,11 +158,9 @@ def save_checked(fleet_dir, held, handles, file_handles=None):
             try:
                 wrote = _save_one(fleet_dir, torrent, handle)
             except Exception as e:
-                _saved_record[key] = ("error", token)  # a resume over the cap will not succeed on the next pass
-                print(
-                    f"[pirateface] smart-seed: no resume data for {_path(fleet_dir, torrent).stem}: {e}",
-                    file=sys.stderr,
-                )
+                if isinstance(e, _OverCapError):  # over the cap will not succeed on the next pass
+                    _saved_record[key] = ("error", token)
+                failures.append(f"[pirateface] smart-seed: no resume data for {_path(fleet_dir, torrent).stem}: {e}")
                 continue
             if not wrote:
                 if dest is not None and not dest.is_file():
@@ -169,10 +172,16 @@ def save_checked(fleet_dir, held, handles, file_handles=None):
                 repo = next((entry.repo_id for entry in held.entries if entry.infohash == torrent), torrent)
             else:
                 repo = torrent.repo_id
-            ui.say(f"[pirateface] smart-seed: saved resume data for {ui.printable(repo)}; a restart can skip its check")
-        return saved
+            saved_lines.append(
+                f"[pirateface] smart-seed: saved resume data for {ui.printable(repo)}; a restart can skip its check"
+            )
     finally:
         _save_lock.release()
+        for line in failures:
+            print(line, file=sys.stderr)
+        for line in saved_lines:
+            ui.say(line)
+    return saved
 
 
 def _save_one(fleet_dir, torrent, handle):
@@ -190,17 +199,20 @@ def _save_one(fleet_dir, torrent, handle):
         if status.state not in _COMPLETE or (errc and errc.value()):
             return False
         ti = handle.torrent_file()
+        if ti is None:
+            return False
+        if _snapshot(fleet_dir, torrent, ti) != files:
+            _discard(dest)  # a file changed after an earlier save: that resume data would skip a check it must not
+            return False
         blob = alerts.resume_data(handle, flags=int(lt.save_resume_flags_t.flush_disk_cache))
-    if ti is None:
-        return False
     if _snapshot(fleet_dir, torrent, ti) != files:
-        _discard(dest)  # a file changed after an earlier save: that resume data would skip a check it must not
+        _discard(dest)  # a file changed during the save: that resume data would skip a check it must not
         return False
     if not blob:
         return False
     data = json.dumps(files).encode() + b"\n" + blob
     if len(data) > _cap(ti):
-        raise ValueError(f"{len(data)} bytes is over the {_cap(ti)} byte limit")
+        raise _OverCapError(f"{len(data)} bytes is over the {_cap(ti)} byte limit")
     # 0600: the trackers can include this account's own announce URL.
     write_bytes(dest, data, mode=0o600)
     return True
