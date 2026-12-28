@@ -22,6 +22,7 @@ from pirateface import ui
 from pirateface._internal.atomic import write_bytes
 from pirateface._internal.files import is_link
 from pirateface.client import alerts
+from pirateface.fleet import hash_trees
 from pirateface.fleet.store import RESUME_DIR, file_path, is_resume_data, torrent_dir
 
 _COMPLETE = (lt.torrent_status.seeding, lt.torrent_status.finished)
@@ -189,9 +190,10 @@ def _save_one(fleet_dir, torrent, handle):
     if dest is None:
         return False
     files = _expected.get((fleet_dir, _record_key(torrent)))
-    # hash_trees may be saving resume data of the same torrent, to add it again. It never touches a per-file one,
-    # whose handle is libtorrent's own.
-    with handle.lock if isinstance(torrent, str) else contextlib.nullcontext():
+    # The watcher may remove this torrent and add it again while the resume data is read. A per-file swarm is
+    # the same kind of handle: its .torrent has no piece layers either.
+    lock = handle.lock if isinstance(handle, hash_trees.Handle) else contextlib.nullcontext()
+    with lock:
         if files is None:
             return False
         status = handle.status()

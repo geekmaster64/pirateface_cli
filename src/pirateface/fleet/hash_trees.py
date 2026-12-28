@@ -61,7 +61,10 @@ class Handle:
         self.unfinished = False  # whether the last look left trees that miss hashes
         self.asked = False  # whether peers were ever asked for hashes
         self.turn = None  # when its download began to learn the hashes; None again once that has ended
-        if atp.ti is not None:
+        self.infohash = None  # the torrent's own id, for a handle whose dict key is not that id
+        ti = getattr(atp, "ti", None)
+        if ti is not None:
+            self.infohash = str(ti.info_hashes().get_best())
             self.examine(atp)
         self.open(atp)
 
@@ -419,15 +422,29 @@ def _libc(name, *args):
         getattr(ctypes.CDLL(None), name)(*args)
 
 
-def watch(handles):
+def watch(*groups):
+    """Watch every handle dict. A per-file swarm is added after this thread starts, into its own dict."""
     _libc("mallopt", M_MMAP_THRESHOLD, 1 << 20)
-    threading.Thread(target=_watch, args=(handles,), daemon=True).start()
+    threading.Thread(target=_watch, args=(groups,), daemon=True).start()
 
 
-def _watch(handles):
+def _pending(groups):
+    """The torrents still building hash trees. A model's key is its infohash. A per-file swarm's key is
+    (model infohash, path), so the id saved with its piece layers is the swarm's own infohash."""
+    pending = {}
+    for group in groups:
+        for key, handle in group.copy().items():
+            if handle.complete or not handle.is_valid():
+                continue
+            identity = key if isinstance(key, str) else getattr(handle, "infohash", None)
+            if identity:
+                pending[identity] = handle
+    return pending
+
+
+def _watch(groups):
     watch, never = Watch(), threading.Event()
     while not never.wait(CHECK_SECONDS):
         with contextlib.suppress(Exception):  # a torrent removed meanwhile, or the session is closing
-            pending = {i: handle for i, handle in handles.copy().items() if not handle.complete and handle.is_valid()}
-            if pending:
+            if pending := _pending(groups):
                 watch.look(pending)

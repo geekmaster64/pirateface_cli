@@ -86,7 +86,7 @@ class Session:
         """At startup: what is held seeds again, and every torrent gets the account's tracker."""
         # file_handles is empty here. per_file.sync fills that same dict once a file verifies.
         account.start(self.handles, self.file_handles)
-        hash_trees.watch(self.handles)
+        hash_trees.watch(self.handles, self.file_handles)
         _resume_held(self.fleet_dir, held, self.handles)
 
     def keep_seeding(self, held, refresh=True):

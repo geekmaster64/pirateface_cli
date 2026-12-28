@@ -11,8 +11,9 @@ from pirateface.client import api
 from pirateface.client.api import transport as api_transport
 from pirateface.client.files import _file_index, real_files
 from pirateface.client.torrent.per_file import shared_upload, single_file_torrent
-from pirateface.client.torrent.session import _get_session, apply_torrent_flags
+from pirateface.client.torrent.session import _get_session
 from pirateface.config import MIN_FILE_BYTES
+from pirateface.fleet import hash_trees
 from pirateface.fleet.resume import forget, prepare
 from pirateface.fleet.store import torrent_dir
 
@@ -73,7 +74,9 @@ def _join(entry, fleet_dir, model_ti):
         return None
     atp, _resumed = prepare(_params(ti, entry, fleet_dir), fleet_dir, entry)
     try:
-        return _get_session().add_torrent(apply_torrent_flags(atp))
+        # The same watcher as a model torrent. A per-file .torrent has no piece layers, so libtorrent
+        # builds a hash tree for the file. On a node with hundreds of files that is gigabytes, unwatched.
+        return hash_trees.add(atp)
     except BaseException:  # not in file_handles, so leave() would never drop its record
         forget(fleet_dir, key)
         raise
@@ -84,8 +87,12 @@ def leave(key, fleet_dir, file_handles):
     forget(fleet_dir, key)
     _not_shared.pop(key, None)
     h = file_handles.pop(key, None)
-    if h is not None:
-        with contextlib.suppress(RuntimeError):  # already removed from the session
+    if h is None:
+        return
+    with contextlib.suppress(RuntimeError):  # already removed from the session
+        if isinstance(h, hash_trees.Handle):
+            hash_trees.remove(h)  # also tells the watcher this torrent is gone
+        else:
             _get_session().remove_torrent(h)
 
 

@@ -270,9 +270,10 @@ class PerFileResumeTests(unittest.TestCase):
         self._join_and_save()
         handle, seen = self.client.file_handles[self.key], []
         delete = self.client.delete
+        raw = handle.raw
 
         def look(path):
-            seen.append((path, path.exists(), handle in self.session.get_torrents()))
+            seen.append((path, path.exists(), raw in self.session.get_torrents()))
             delete(path)
 
         prune_resume(self.fleet, self.held)

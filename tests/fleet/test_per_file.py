@@ -10,7 +10,7 @@ from unittest import mock
 import libtorrent as lt
 
 from pirateface.client.api import transport as api_transport
-from pirateface.fleet import per_file, runner
+from pirateface.fleet import hash_trees, per_file, runner
 from pirateface.fleet.rates import RateSnapshot
 from pirateface.fleet.store import HeldFile, Store
 
@@ -53,12 +53,14 @@ class SharedTests(unittest.TestCase):
 class SyncTests(unittest.TestCase):
     def setUp(self):
         per_file._not_shared.clear()
+        self.session = mock.Mock()
         patches = [
             mock.patch.object(per_file, "_verified", return_value=True),
             mock.patch.object(per_file, "_load", return_value=object()),
-            mock.patch.object(per_file, "_params", return_value=object()),
+            mock.patch.object(per_file, "_params", return_value=SimpleNamespace(ti=None, flags=0)),
             mock.patch.object(per_file, "prepare", side_effect=lambda atp, *_: (atp, False)),
-            mock.patch.object(per_file, "_get_session"),
+            mock.patch.object(per_file, "_get_session", return_value=self.session),
+            mock.patch.object(hash_trees, "_get_session", return_value=self.session),
             mock.patch.object(api_transport, "_down_until", 0.0),
         ]
         for p in patches:
@@ -74,6 +76,7 @@ class SyncTests(unittest.TestCase):
             per_file.sync(entries, Path("/fleet"), _handles(V1, "e" * 40), file_handles)
             per_file.sync(entries, Path("/fleet"), _handles(V1, "e" * 40), file_handles)
         self.assertEqual(len(file_handles), 1)
+        self.assertIsInstance(next(iter(file_handles.values())), hash_trees.Handle)
         self.assertEqual(lookup.call_count, 1)
 
     def test_not_shared_for_one_entry_is_shared_for_another(self):
@@ -135,6 +138,40 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(file_handles, {})
         per_file._get_session.return_value.remove_torrent.assert_called_once_with(h)
         lookup.assert_not_called()
+
+
+class WatchedTests(unittest.TestCase):
+    def test_a_per_file_swarm_is_watched_until_its_trees_are_known(self):
+        model = SimpleNamespace(complete=False, is_valid=lambda: True)
+        big = SimpleNamespace(complete=False, is_valid=lambda: True, infohash="ab" * 20)
+        done = SimpleNamespace(complete=True, is_valid=lambda: True, infohash="cd" * 20)
+        unnamed = SimpleNamespace(complete=False, is_valid=lambda: True, infohash=None)
+        pending = hash_trees._pending(
+            [{"m" * 40: model}, {("ih", "a.bin"): big, ("ih", "b.bin"): done, ("ih", "c.bin"): unnamed}]
+        )
+        self.assertEqual(set(pending), {"m" * 40, "ab" * 20})
+        self.assertIs(pending["ab" * 20], big)
+
+    def test_a_per_file_handle_keeps_its_own_infohash(self):
+        """Piece layers are saved under the swarm's id. Its dict key is (model infohash, path), not that id."""
+        ti = mock.Mock()
+        ti.info_hashes.return_value.get_best.return_value = "ab" * 20
+        with (
+            mock.patch.object(hash_trees, "_get_session", return_value=mock.Mock()),
+            mock.patch.object(hash_trees.Handle, "examine"),
+        ):
+            handle = hash_trees.add(SimpleNamespace(ti=ti, flags=0))
+        self.assertEqual(handle.infohash, "ab" * 20)
+
+    def test_a_watched_per_file_torrent_is_removed_through_hash_trees(self):
+        session = mock.Mock()
+        with mock.patch.object(hash_trees, "_get_session", return_value=session):
+            handle = hash_trees.add(SimpleNamespace(ti=None, flags=0))
+        file_handles = {(V1, "x.bin"): handle}
+        with mock.patch.object(hash_trees, "remove") as remove:
+            per_file.leave((V1, "x.bin"), Path("/fleet"), file_handles)
+        remove.assert_called_once_with(handle)
+        self.assertEqual(file_handles, {})
 
 
 class LeaveTests(unittest.TestCase):
