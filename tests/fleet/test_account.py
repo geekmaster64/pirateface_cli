@@ -74,6 +74,41 @@ class AccountTrackerTests(unittest.TestCase):
             account._follow({"a": broken, "b": good})
         good.add_tracker.assert_called_once_with({"url": MINE, "tier": 0})
 
+    def test_a_per_file_torrent_opened_later_gets_it_too(self):
+        session = listening_session({"listen_interfaces": "127.0.0.1:0", "enable_dht": False, "enable_lsd": False})
+        model = lt.parse_magnet_uri(f"magnet:?xt=urn:btih:{'ab' * 20}")
+        one_file = lt.parse_magnet_uri(f"magnet:?xt=urn:btih:{'cd' * 20}")
+        with tempfile.TemporaryDirectory() as save_path:
+            model.save_path = one_file.save_path = save_path
+            model.trackers, model.tracker_tiers = PUBLIC, list(range(len(PUBLIC)))
+            one_file.trackers, one_file.tracker_tiers = PUBLIC, list(range(len(PUBLIC)))
+            model_handle, file_handle = session.add_torrent(model), session.add_torrent(one_file)
+            files = {}
+
+            def sleep(_seconds):
+                if "file" not in files:  # the first pass sees only the model torrent, as startup does
+                    files["file"] = file_handle
+                    return
+                raise Stop
+
+            with (
+                mock.patch.object(account, "_get_session"),
+                mock.patch.object(account, "seeding_tracker", return_value=MINE),
+                mock.patch.object(account.time, "sleep", side_effect=sleep),
+                contextlib.redirect_stdout(io.StringIO()) as out,
+                self.assertRaises(Stop),
+            ):
+                account._follow({"model": model_handle}, files)
+            found = {
+                id(handle): [(t["url"], t["tier"]) for t in handle.trackers()] for handle in (model_handle, file_handle)
+            }
+            session.remove_torrent(model_handle)
+            session.remove_torrent(file_handle)
+        expected = [(PUBLIC[0], 0), (PUBLIC[1], 1), (MINE, 2)]
+        self.assertEqual(found[id(model_handle)], expected)
+        self.assertEqual(found[id(file_handle)], expected)
+        self.assertNotIn("6970", out.getvalue())
+
     def test_nothing_is_changed_without_a_key(self):
         with mock.patch.object(account, "read_key", return_value=None), mock.patch.object(account, "_get_session") as s:
             account.start({})

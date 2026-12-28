@@ -17,15 +17,15 @@ def announce_everywhere():
     _get_session().apply_settings({"announce_to_all_tiers": True, "announce_to_all_trackers": True})
 
 
-def start(handles):
-    """Keep the account's tracker on every open torrent. Without a key nothing changes. The URL is a credential:
-    it is never printed or saved."""
+def start(*groups):
+    """Keep the account's tracker on every open torrent in each group. A torrent put into one of them later is
+    picked up on the next pass. Without a key nothing changes. The URL is a credential: it is never printed or saved."""
     if read_key():
         _get_session()  # opened here, so the thread below never opens a second one
-        threading.Thread(target=_follow, args=(handles,), daemon=True).start()
+        threading.Thread(target=_follow, args=groups, daemon=True).start()
 
 
-def _follow(handles):
+def _follow(*groups):
     warned = False
     while not (url := seeding_tracker()):
         if not warned:
@@ -38,9 +38,10 @@ def _follow(handles):
     print("[pirateface] smart-seed: seeding counts on your account", flush=True)
     announce_everywhere()  # not before: a model built under another account still has that account's tracker
     while True:
-        for handle in handles.copy().values():
-            with contextlib.suppress(Exception):  # removed meanwhile, or its trackers cannot be read
-                _add(handle, url)
+        for group in groups:
+            for handle in group.copy().values():
+                with contextlib.suppress(Exception):  # removed meanwhile, or its trackers cannot be read
+                    _add(handle, url)
         time.sleep(CHECK_SECONDS)
 
 
