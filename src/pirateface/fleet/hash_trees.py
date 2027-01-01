@@ -30,6 +30,9 @@ ANSWER_SECONDS = 5  # a peer that was asked for hashes answers by then
 QUIET_SECONDS = 10  # no trees built for this long: what is below LIMIT goes too
 TURN_SECONDS = 600  # the longest a torrent that learns its hashes keeps the next one waiting
 M_MMAP_THRESHOLD = -3
+# libtorrent's bdecode refuses a buffer larger than this with bdecode:6, "bencoded item count limit exceeded".
+# Resume data for a large v2 torrent holds hash trees and can exceed it. A higher token limit does not help.
+_BDECODE_MAX = (1 << 29) - 1
 
 
 def _memory():
@@ -195,6 +198,8 @@ def look_for_peers(handle, priorities=None):
     minute later. An empty list requests just the metadata. None keeps the previous selection."""
     with handle.lock:
         if data := alerts.resume_data(handle.raw):
+            if len(data) > _BDECODE_MAX:  # the open torrent stays; adding it again would check every file
+                return
             atp = lt.read_resume_data(data)
             atp.ti = handle.raw.torrent_file()
             if priorities is not None and atp.ti is not None:
@@ -335,7 +340,10 @@ def _trees_grew(handle):
         layered = list(_layered(raw.torrent_file()))
         raw.set_download_limit(handle.slowest())  # in case they are being built right now
         try:
-            trees = lt.bdecode(alerts.resume_data(raw, timeout=2))[b"trees"]
+            data = alerts.resume_data(raw, timeout=2)
+            if not data or len(data) > _BDECODE_MAX:
+                return True
+            trees = lt.bdecode(data)[b"trees"]
         finally:
             raw.set_download_limit(handle.rate or -1)
         handle.built = sum(_tree_bytes(size) for i, _, size in layered if len(trees[i][b"hashes"]) > 32)  # its root
@@ -363,7 +371,7 @@ def _swap(infohash, handle, quiet):
     handle.received = 0
     raw = handle.raw
     ti, data = raw.torrent_file(), alerts.resume_data(raw)
-    if not data:
+    if not data or len(data) > _BDECODE_MAX:
         return 0
     params, info = lt.bdecode(data), lt.bdecode(ti.info_section())
     trees = params.get(b"trees") or []
