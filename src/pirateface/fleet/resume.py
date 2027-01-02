@@ -26,6 +26,9 @@ from pirateface.fleet.store import RESUME_DIR, file_path, is_resume_data, torren
 
 _COMPLETE = (lt.torrent_status.seeding, lt.torrent_status.finished)
 _MIN_CAP = 8 * 1024 * 1024
+# libtorrent's bdecode refuses a buffer larger than this with bdecode:6, "bencoded item count limit exceeded".
+# Resume data for a large v2 torrent holds hash trees and can exceed it. A higher token limit does not help.
+_BDECODE_MAX = (1 << 29) - 1
 _UNSURE = "unsure"  # in place of a file's size and time: equal to no file on disk
 _expected = {}  # (fleet dir, infohash or (infohash, path)) -> the files as they were before libtorrent checked them, or once it had fetched them
 _saved_record = {}  # (fleet dir, record key) -> token of the record last written, or ("error", token)
@@ -210,6 +213,9 @@ def _save_one(fleet_dir, torrent, handle):
         return False
     if not blob:
         return False
+    blob = _readable_resume(blob)
+    if blob is None:
+        return False
     data = json.dumps(files).encode() + b"\n" + blob
     if len(data) > _cap(ti):
         raise _OverCapError(f"{len(data)} bytes is over the {_cap(ti)} byte limit")
@@ -231,7 +237,8 @@ def prepare(atp, fleet_dir, torrent):
 
 def attach_resume(atp, fleet_dir, torrent):
     """The params to add when saved resume data still matches the files, else None. They are read_resume_data's own
-    object, so its hash trees stay with the piece list: without them one bad byte fails every piece."""
+    object, so its hash trees stay with the piece list when the blob fits: without them one bad byte fails every piece.
+    A blob over libtorrent's decode limit is loaded without those trees, which is the only way that blob can be read."""
     path = _safe_dest(fleet_dir, torrent)
     limit = _cap(atp.ti)
     try:
@@ -257,6 +264,9 @@ def attach_resume(atp, fleet_dir, torrent):
         head, _, blob = raw.partition(b"\n")
         files = json.loads(head)
         if files != _snapshot(fleet_dir, torrent, atp.ti) or not _opens(fleet_dir, torrent, files):
+            return None
+        blob = _readable_resume(blob)
+        if blob is None:
             return None
         parsed = lt.read_resume_data(blob)
         if str(parsed.info_hashes.get_best()) != str(atp.ti.info_hashes().get_best()):
@@ -294,6 +304,46 @@ def _path(fleet_dir, torrent):
 def _cap(ti):
     """Resume data is about 0.2% of a torrent."""
     return max(_MIN_CAP, ti.total_size() // 100)
+
+
+def _readable_resume(blob):
+    """The resume blob libtorrent can decode, or None. A blob over the bdecode limit is kept only when dropping
+    its hash trees brings it under that limit. The piece list stays, so a restart can skip the file check."""
+    if len(blob) <= _BDECODE_MAX:
+        return blob
+    blob = _drop_trees(blob)
+    return blob if len(blob) <= _BDECODE_MAX else None
+
+
+def _drop_trees(blob):
+    """The same resume dict without its trees entry. Walks the bencode so a blob over the decode limit can still
+    be rewritten: libtorrent cannot parse that blob at all."""
+    if not blob.startswith(b"d"):
+        raise ValueError("resume data is not a bencoded dict")
+    out = bytearray(b"d")
+    at = 1
+    while blob[at] != ord("e"):
+        key_end = _bencode_end(blob, at)
+        value_end = _bencode_end(blob, key_end)
+        if blob[at:key_end].split(b":", 1)[1] != b"trees":
+            out += blob[at:value_end]
+        at = value_end
+    out += b"e"
+    return bytes(out)
+
+
+def _bencode_end(data, at):
+    """Offset just past the bencoded value that starts at `at`."""
+    kind = data[at]
+    if kind == ord("i"):
+        return data.index(b"e", at) + 1
+    if kind in (ord("l"), ord("d")):
+        at += 1
+        while data[at] != ord("e"):
+            at = _bencode_end(data, at)
+        return at + 1
+    colon = data.index(b":", at)
+    return colon + 1 + int(data[at:colon])
 
 
 def _opens(fleet_dir, torrent, files):

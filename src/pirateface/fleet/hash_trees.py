@@ -18,6 +18,7 @@ from pirateface._internal.atomic import write_bytes
 from pirateface.client import alerts
 from pirateface.client.torrent.session import _get_session, apply_torrent_flags
 from pirateface.client.torrent.state import CACHE_DIR
+from pirateface.fleet.resume import _BDECODE_MAX
 from pirateface.magnet import _CHECKING
 
 LIMIT = 384 << 20  # bytes the process may grow by before the torrents that got hashes are added again
@@ -30,9 +31,6 @@ ANSWER_SECONDS = 5  # a peer that was asked for hashes answers by then
 QUIET_SECONDS = 10  # no trees built for this long: what is below LIMIT goes too
 TURN_SECONDS = 600  # the longest a torrent that learns its hashes keeps the next one waiting
 M_MMAP_THRESHOLD = -3
-# libtorrent's bdecode refuses a buffer larger than this with bdecode:6, "bencoded item count limit exceeded".
-# Resume data for a large v2 torrent holds hash trees and can exceed it. A higher token limit does not help.
-_BDECODE_MAX = (1 << 29) - 1
 
 
 def _memory():
